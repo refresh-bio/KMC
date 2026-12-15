@@ -33,7 +33,12 @@ bool CKMCFile::OpenForRA(const std::string &file_name)
 	if (!OpenASingleFile(file_name + ".kmc_pre", file_pre, size, (char *)"KMCP"))
 		return false;
 
-	ReadParamsFrom_prefix_file_buf(size, open_mode::opened_for_RA);
+	if (!ReadParamsFrom_prefix_file_buf(size, open_mode::opened_for_RA))
+	{
+		fclose(file_pre);
+		file_pre = NULL;
+		return false;
+	}
 
 	if (!OpenASingleFile(file_name + ".kmc_suf", file_suf, size, (char *)"KMCS"))
 		return false;
@@ -232,6 +237,8 @@ bool CKMCFile::ReadParamsFrom_prefix_file_buf(uint64 &size, open_mode _open_mode
 		{
 			rewind(file_pre);
 			my_fseek(file_pre, +4, SEEK_CUR);
+			if (lut_area_size_in_bytes % sizeof(uint64) != 0) //the LUT is an array of uint64
+				return false;
 			prefix_file_buf_size = (lut_area_size_in_bytes + 8) / sizeof(uint64);		//reads without 4 bytes of a header_offset (and without markers)
 			prefix_file_buf = new uint64[prefix_file_buf_size];
 			result = fread(prefix_file_buf, 1, (size_t)(lut_area_size_in_bytes + 8), file_pre);

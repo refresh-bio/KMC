@@ -204,18 +204,33 @@ void CFastqReader::PreparePartForSplitter(uchar* data, uint64 size, uint32 /*id*
 			CCriticalErrorHandler::Inst().HandleCriticalError(ostr.str());
 		}
 
+		auto bad_bam = [&]()
+		{
+			CCriticalErrorHandler::Inst().HandleCriticalError("Error: BAM header is truncated or corrupted");
+		};
+
 		int32_t l_text = 0;
 		bpos = 4;
+		if (size < 12) //magic + l_text + n_ref
+			bad_bam();
 		read_int32_t(l_text, data, bpos);
 
+		if (l_text < 0 || (uint64_t)l_text > size - bpos - 4) //room for l_text bytes and n_ref
+			bad_bam();
 		bpos += l_text;
 		int32_t n_ref = 0;
 
 		read_int32_t(n_ref, data, bpos);
+		if (n_ref < 0)
+			bad_bam();
 		for (int32_t i = 0; i < n_ref; ++i)
 		{
 			int32_t l_name = 0;
+			if (size - bpos < 4)
+				bad_bam();
 			read_int32_t(l_name, data, bpos);
+			if (l_name < 0 || (uint64_t)l_name > size - bpos || size - bpos - l_name < 4) //name + l_ref
+				bad_bam();
 			bpos += l_name;
 			bpos += 4;
 		}
@@ -242,8 +257,12 @@ void CFastqReader::PreparePartForSplitter(uchar* data, uint64 size, uint32 /*id*
 		uint64_t prev_bpos = 0;
 		read_int32_t(prev_block_size, state.prev_part_data, prev_bpos);
 
+		if (prev_block_size < 32 || (uint64_t)prev_block_size < state.prev_part_size - 4) //a BAM record is at least 32 bytes
+			CCriticalErrorHandler::Inst().HandleCriticalError("Error: BAM record size is corrupted");
 
 		uint64_t missing = prev_block_size - (state.prev_part_size - 4);
+		if (bpos > size || missing > size - bpos || state.prev_part_size + missing > part_size)
+			CCriticalErrorHandler::Inst().HandleCriticalError("Error: BAM record is truncated or corrupted");
 		memcpy(state.prev_part_data + state.prev_part_size, data + bpos, missing);
 		state.prev_part_size += missing;
 		bpos += missing;
@@ -319,6 +338,9 @@ void CFastqReader::PreparePartForSplitter(uchar* data, uint64 size, uint32 /*id*
 		else
 		{
 			read_int32_t(block_size, data, bpos);
+
+			if (block_size < 32) //a BAM record is at least 32 bytes; also rejects negative sizes
+				CCriticalErrorHandler::Inst().HandleCriticalError("Error: BAM record size is corrupted");
 
 			if (bpos + block_size > size)
 			{
