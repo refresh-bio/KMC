@@ -44,6 +44,7 @@ PY_FLAGS =
 
 ifeq ($(D_OS),MACOS)
 	CC = g++-15
+	ZLIB_ENV = CFLAGS="-O3 -Dfdopen=fdopen"
 	ifeq ($(D_ARCH),ARM64)
 		CPU_FLAGS = -march=armv8.4-a
 	else
@@ -141,7 +142,7 @@ $(KMC_TOOLS_DIR)/percent_progress.o \
 $(KMC_TOOLS_DIR)/kff_info_reader.o
 
 $(LIB_ZLIB):
-	cd 3rd_party/cloudflare; ./configure; make libz.a
+	cd 3rd_party/cloudflare; $(ZLIB_ENV) ./configure; make libz.a
 
 $(KMC_CLI_OBJS) $(KMC_CORE_OBJS) $(KMC_DUMP_OBJS) $(KMC_API_OBJS) $(KFF_OBJS) $(KMC_TOOLS_OBJS): %.o: %.cpp
 	$(CC) $(CFLAGS) -I 3rd_party/cloudflare -c $< -o $@
