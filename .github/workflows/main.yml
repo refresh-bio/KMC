@@ -59,8 +59,8 @@ jobs:
     - uses: maxim-lobanov/setup-xcode@v1
       with:
         xcode-version: 'latest-stable'
-    - name: install gcc
-      run: brew list gcc >/dev/null 2>&1 || brew install gcc
+    - name: install gcc 15
+      run: brew list gcc@15 >/dev/null 2>&1 || brew install gcc@15
     - name: make
       run: make -j12 kmc
 
