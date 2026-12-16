@@ -43,8 +43,7 @@ STATIC_LFLAGS =
 PY_FLAGS =
 
 ifeq ($(D_OS),MACOS)
-	CC = g++-11
-
+	CC = g++-15
 	ifeq ($(D_ARCH),ARM64)
 		CPU_FLAGS = -march=armv8.4-a
 	else
