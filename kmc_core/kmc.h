@@ -78,6 +78,7 @@ template <unsigned SIZE> class CKMC {
 	void ShowSettingsStage1();
 	void ShowSettingsStage2();
 	void ShowSettingsSmallKOpt();
+	std::string RunConfigJson(bool small_k_opt) const;
 
 
 	//small k
@@ -660,6 +661,45 @@ template <unsigned SIZE> void CKMC<SIZE>::ShowSettingsStage2()
 }
 
 //----------------------------------------------------------------------------------
+// Parameters of the run, stored in the history of the output database. The input files are only in the command line
+template <unsigned SIZE> std::string CKMC<SIZE>::RunConfigJson(bool small_k_opt) const
+{
+	const char* input_format = "";
+	switch (Params.file_type)
+	{
+	case InputType::FASTA: input_format = "fasta"; break;
+	case InputType::FASTQ: input_format = "fastq"; break;
+	case InputType::MULTILINE_FASTA: input_format = "multiline fasta"; break;
+	case InputType::BAM: input_format = "bam"; break;
+	case InputType::KMC: input_format = "kmc"; break;
+	}
+	kmcdb::JsonObject res;
+	res.Add("kmer_len", Params.kmer_len)
+		.Add("canonicalization", Params.both_strands ? "lexi" : "dont")
+		.Add("homopolymer_compressed", Params.homopolymer_compressed)
+		.Add("input_format", input_format)
+		.Add("input_files", Params.input_file_names.size())
+		.Add("cutoff_min", Params.cutoff_min)
+		.Add("cutoff_max", Params.cutoff_max)
+		.Add("counter_max", Params.counter_max)
+		.Add("max_memory_bytes", Params.max_mem_size)
+		.Add("threads", Params.n_threads)
+		.Add("small_k_optimization", small_k_opt);
+	if (small_k_opt)
+		return res.str(); //the rest is not used
+
+	res.Add("signature_len", Params.signature_len)
+		.Add("signature_selection_scheme", KMC::to_string(Params.signature_selection_scheme))
+		.Add("bins", Params.n_bins)
+		.Add("ram_only", Params.mem_mode)
+		.Add("strict_memory", Params.use_strict_mem)
+		.Add("sorters", Params.n_sorters)
+		.Add("stage2_max_memory_bytes", Params.max_mem_stage2)
+		.Add("max_x", Params.max_x);
+	return res.str();
+}
+
+//----------------------------------------------------------------------------------
 // Show the settings of the KMC (in verbose mode only)
 template <unsigned SIZE> void CKMC<SIZE>::ShowSettingsSmallKOpt()
 {
@@ -935,6 +975,9 @@ public:
 template <unsigned SIZE>
 KMC::Stage2Results CKMC<SIZE>::ProcessSmallKOptimization_Stage2()
 {
+	if (Queues.kmcdb_writer_small_k_opt)
+		Queues.kmcdb_writer_small_k_opt->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(true));
+
 	//just wrap and go to 100 immadiatelly at this method end
 	//we could not show this, but for example in MKMC we assume there will be 200% notfied by progress observer
 	CPercentProgress percent_progress("Stage 2: ", true, Params.percentProgressObserver);
@@ -1682,6 +1725,8 @@ template <unsigned SIZE> KMC::Stage2Results CKMC<SIZE>::ProcessStage2_impl()
 	Params.max_mem_stage2 = MIN(Params.max_mem_stage2, stage2_size);
 
 	ShowSettingsStage2();
+	if (Queues.kmcdb_writer)
+		Queues.kmcdb_writer->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(false));
 
 	// ***** Stage 2 *****
 	Queues.bd->reset_reading();

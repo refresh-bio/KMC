@@ -1,6 +1,10 @@
 #ifndef METADATA_H_
 #define METADATA_H_
 #include "utils.h"
+#include <cmath>
+#include <concepts>
+#include <limits>
+#include <sstream>
 #include <variant>
 
 namespace kmcdb
@@ -241,85 +245,241 @@ namespace kmcdb
 		}
 	}
 
+	//writes a JSON object: values are added one by one, in this order
+	class JsonObject
+	{
+		std::string content;
+
+		static std::string quoted(const std::string& str)
+		{
+			static constexpr char hex[] = "0123456789abcdef";
+			std::string res = "\"";
+			for (const char c : str)
+			{
+				const auto code = static_cast<unsigned char>(c);
+				if (c == '"' || c == '\\')
+				{
+					res += '\\';
+					res += c;
+				}
+				else if (code < 0x20)
+				{
+					res += "\\u00";
+					res += hex[code >> 4];
+					res += hex[code & 15];
+				}
+				else
+					res += c;
+			}
+			return res + "\"";
+		}
+
+		static std::string value_string(const std::string& value) { return quoted(value); }
+		static std::string value_string(const char* value) { return quoted(value); }
+		static std::string value_string(bool value) { return value ? "true" : "false"; }
+		static std::string value_string(const JsonObject& value) { return value.str(); }
+		static std::string value_string(double value)
+		{
+			std::ostringstream str;
+			str << value;
+			return std::isfinite(value) ? str.str() : "null";
+		}
+		template<std::integral T>
+		static std::string value_string(T value) { return std::to_string(value); }
+		template<typename T>
+		static std::string value_string(const std::vector<T>& values)
+		{
+			std::string res = "[";
+			for (const auto& value : values)
+				res += (res.size() == 1 ? "" : ",") + value_string(value);
+			return res + "]";
+		}
+	public:
+		template<typename T>
+		JsonObject& Add(const std::string& name, const T& value)
+		{
+			content += (content.empty() ? "" : ",") + quoted(name) + ":" + value_string(value);
+			return *this;
+		}
+		//json: a value that is already JSON; empty: null
+		JsonObject& AddJson(const std::string& name, const std::string& json)
+		{
+			content += (content.empty() ? "" : ",") + quoted(name) + ":" + (json.empty() ? "null" : json);
+			return *this;
+		}
+		std::string str() const
+		{
+			return "{" + content + "}";
+		}
+	};
+
+	//One run of a program that made a database. The stream `history` has one part for each item: the runs that made the database,
+	//its input databases, their inputs and so on. An item is after the items of its inputs, the last one is the run
+	//that made this database, so the items are a tree (a database used many times has one item).
 	struct HistoryItem
 	{
-		//mkokot_TODO: consider adding hardware concurrency, some hardware info, like cpu, ram
-		uint64_t open_time{}; //time when the writer object was created
+		struct Input
+		{
+			static constexpr uint64_t NoItem = std::numeric_limits<uint64_t>::max();
+			std::string path; //as given to the program
+			uint64_t item = NoItem; //index of the item of this database in the stream; NoItem: its history is not known
+		};
+
+		std::string program; //name and version; empty: not given
+		uint64_t open_time{}; //time when the writer object was created (ms since 1970)
 		uint64_t close_time{}; //time when the writer object was closed
 		uint64_t mem_peak_bytes{};
-		std::string command_line;
+		std::vector<std::string> command_line;
+		std::string output; //path of the database
+		std::vector<Input> inputs; //only databases
+		std::string config; //JSON object with the parameters of the run, its content depends on the program; may be empty
+		std::string system_info; //JSON object
 		std::string info; //some additional info
-		std::string system_info;
 
 		//currently only capture std::cerr, and std::cout - capture other ways to stdout stderr seams to be tricky and I am not sure needed here
 		std::string std_cout;
 		std::string std_cerr;
 
 	private:
+		//each field is: its name, the size of the value and the value, so unknown fields (of newer versions) can be skipped
+		static void serialize_field(const std::string& name, const std::vector<uint8_t>& value, std::vector<uint8_t>& serialized)
+		{
+			refresh::serialization::serialize_string_with_len(name, serialized);
+			refresh::serialization::serialize_little_endian(static_cast<uint64_t>(value.size()), serialized);
+			serialized.insert(serialized.end(), value.begin(), value.end());
+		}
+		static void serialize_field(const std::string& name, uint64_t value, std::vector<uint8_t>& serialized)
+		{
+			std::vector<uint8_t> bytes;
+			refresh::serialization::serialize_little_endian(value, bytes);
+			serialize_field(name, bytes, serialized);
+		}
+		//an empty string is not stored
+		static void serialize_field(const std::string& name, const std::string& value, std::vector<uint8_t>& serialized)
+		{
+			if (!value.empty())
+				serialize_field(name, std::vector<uint8_t>(value.begin(), value.end()), serialized);
+		}
 
-		static void serialize_single(const std::string& name, uint64_t value, std::vector<uint8_t>& serialized)
+		//reads from a range of bytes, throws if they end too early
+		class FieldReader
 		{
-			using namespace refresh::serialization;
-			serialize_string_with_len(name, serialized);
-			serialize_little_endian(value, serialized);
-		}
-		static void serialize_single(const std::string& name, const std::string& value, std::vector<uint8_t>& serialized)
-		{
-			using namespace refresh::serialization;
-			serialize_string_with_len(name, serialized);
-			serialize_string_with_len(value, serialized);
-		}
-
-		static void load_single(uint64_t& value, const  std::vector<uint8_t>& serialized, size_t& read_pos)
-		{
-			using namespace refresh::serialization;
-			load_little_endian(value, serialized, read_pos);
-		}
-		static void load_single(std::string& value, const std::vector<uint8_t>& serialized, size_t& read_pos)
-		{
-			using namespace refresh::serialization;
-			load_string(value, serialized, read_pos);
-		}
+			const std::vector<uint8_t>& bytes;
+			size_t pos = 0;
+		public:
+			explicit FieldReader(const std::vector<uint8_t>& bytes) : bytes(bytes) { }
+			bool Finished() const { return pos == bytes.size(); }
+			uint64_t Number()
+			{
+				require(sizeof(uint64_t));
+				uint64_t res{};
+				refresh::serialization::load_little_endian(res, bytes, pos);
+				return res;
+			}
+			std::vector<uint8_t> Bytes()
+			{
+				const uint64_t size = Number();
+				require(size);
+				std::vector<uint8_t> res(bytes.begin() + pos, bytes.begin() + pos + size);
+				pos += size;
+				return res;
+			}
+			std::string String()
+			{
+				const auto res = Bytes();
+				return std::string(res.begin(), res.end());
+			}
+		private:
+			void require(uint64_t size) const
+			{
+				if (size > bytes.size() - pos)
+					throw std::runtime_error("Wrong history item in the database");
+			}
+		};
 
 	public:
 		void serialize(std::vector<uint8_t>& serialized) const
 		{
-#define SERIALIZE_WRAPPER(x) serialize_single(#x, x, serialized);
-			SERIALIZE_WRAPPER(open_time)
-			SERIALIZE_WRAPPER(close_time)
-			SERIALIZE_WRAPPER(mem_peak_bytes)
-			SERIALIZE_WRAPPER(command_line)
-			SERIALIZE_WRAPPER(system_info)
-			SERIALIZE_WRAPPER(info)
-			SERIALIZE_WRAPPER(std_cout)
-			SERIALIZE_WRAPPER(std_cerr)
-#undef SERIALIZE_WRAPPER
+			serialize_field("program", program, serialized);
+			serialize_field("open_time", open_time, serialized);
+			serialize_field("close_time", close_time, serialized);
+			serialize_field("mem_peak_bytes", mem_peak_bytes, serialized);
+
+			std::vector<uint8_t> bytes;
+			for (const auto& arg : command_line)
+				refresh::serialization::serialize_string_with_len(arg, bytes);
+			serialize_field("command_line", bytes, serialized);
+
+			serialize_field("output", output, serialized);
+
+			bytes.clear();
+			for (const auto& input : inputs)
+			{
+				refresh::serialization::serialize_string_with_len(input.path, bytes);
+				refresh::serialization::serialize_little_endian(input.item, bytes);
+			}
+			serialize_field("inputs", bytes, serialized);
+
+			serialize_field("config", config, serialized);
+			serialize_field("system_info", system_info, serialized);
+			serialize_field("info", info, serialized);
+			serialize_field("std_cout", std_cout, serialized);
+			serialize_field("std_cerr", std_cerr, serialized);
 		}
 
 		void load(const std::vector<uint8_t>& serialized)
 		{
-			//unknown fields will be just skipped
-			using namespace refresh::serialization;
-			size_t read_pos{};
-			std::string name;
-
-#define LOAD_WRAPPER(x) if (#x == name) { load_single(x, serialized, read_pos); continue; }
-			while (read_pos < serialized.size())
+			*this = HistoryItem{};
+			FieldReader reader(serialized);
+			while (!reader.Finished())
 			{
-				load_string(name, serialized, read_pos);
+				const std::string name = reader.String();
+				const std::vector<uint8_t> value = reader.Bytes();
+				FieldReader value_reader(value);
+				const auto as_string = [&] { return std::string(value.begin(), value.end()); };
 
-				LOAD_WRAPPER(open_time)
-				LOAD_WRAPPER(close_time)
-				LOAD_WRAPPER(mem_peak_bytes)
-				LOAD_WRAPPER(command_line)
-				LOAD_WRAPPER(system_info)
-				LOAD_WRAPPER(info)
-				LOAD_WRAPPER(std_cout)
-				LOAD_WRAPPER(std_cerr)
-
-				//if we are here we could signalize unknown field somehow
+				if (name == "program") program = as_string();
+				else if (name == "open_time") open_time = value_reader.Number();
+				else if (name == "close_time") close_time = value_reader.Number();
+				else if (name == "mem_peak_bytes") mem_peak_bytes = value_reader.Number();
+				else if (name == "command_line")
+					while (!value_reader.Finished())
+						command_line.push_back(value_reader.String());
+				else if (name == "output") output = as_string();
+				else if (name == "inputs")
+					while (!value_reader.Finished())
+					{
+						Input input;
+						input.path = value_reader.String();
+						input.item = value_reader.Number();
+						inputs.push_back(std::move(input));
+					}
+				else if (name == "config") config = as_string();
+				else if (name == "system_info") system_info = as_string();
+				else if (name == "info") info = as_string();
+				else if (name == "std_cout") std_cout = as_string();
+				else if (name == "std_cerr") std_cerr = as_string();
+				//other fields are of a newer version, skipped
 			}
-#undef LOAD_WRAPPER
+		}
+
+		//without std_cout and std_cerr
+		JsonObject ToJson() const
+		{
+			JsonObject res;
+			res.Add("program", program).Add("open_time_ms", open_time).Add("close_time_ms", close_time).Add("mem_peak_bytes", mem_peak_bytes)
+				.Add("command_line", command_line).Add("output", output);
+			std::vector<JsonObject> json_inputs;
+			for (const auto& input : inputs)
+			{
+				json_inputs.emplace_back().Add("path", input.path);
+				if (input.item == Input::NoItem)
+					json_inputs.back().AddJson("item", "null");
+				else
+					json_inputs.back().Add("item", input.item);
+			}
+			res.Add("inputs", json_inputs).AddJson("config", config).AddJson("system_info", system_info).Add("info", info);
+			return res;
 		}
 	};
 

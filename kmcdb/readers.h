@@ -67,6 +67,21 @@ namespace kmcdb
 				return Ith(history_item, static_cast<int>(GetNumHistoryItems()) - 1);
 			}
 
+			//all items, the last one is the run that made this database (see HistoryItem)
+			std::vector<HistoryItem> All()
+			{
+				std::vector<HistoryItem> res(GetNumHistoryItems());
+				for (size_t i = 0; i < res.size(); ++i)
+				{
+					if (!Ith(res[i], static_cast<int>(i)))
+						throw std::runtime_error("Cannot read the history of the database");
+					for (const auto& input : res[i].inputs)
+						if (input.item != HistoryItem::Input::NoItem && input.item >= i)
+							throw std::runtime_error("Wrong history item in the database");
+				}
+				return res;
+			}
+
 			void Reset()
 			{
 				archive->rewind(stream_id);

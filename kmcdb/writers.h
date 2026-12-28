@@ -5,6 +5,7 @@
 #include "capture_ostream.h"
 #include "capture_sys_hw_cmd.h"
 #include <iostream>
+#include <map>
 
 //mkokot_TODO: poniewaz generalnie te klasy nie wszystko kontroluja
 //moze warto by bylo dodac taki wariant ktory dziala dla dlugosci k-mera = 0
@@ -65,61 +66,56 @@ namespace kmcdb
 
 			void capture_command_line_system_and_hw_info()
 			{
-				const auto v_cmd = detail::get_command_line_args();
-				std::string cmd;
-				for (const auto& item : v_cmd)
-					cmd += item + " ";
+				cur_item.command_line = detail::get_command_line_args();
 
-				//remove last ' '
-				if (!cmd.empty())
-					cmd.pop_back();
+				const OSInfo os_info;
+				const CPUInfo cpu_info;
 
-				//mkokot_TODO: probably better store as vector<string>
-				//this is because we may have parameters with whitespaces
-				//and this way we lost this info
-				cur_item.command_line = std::move(cmd);
+				JsonObject os, cpu, ram, system_info;
+				os.Add("Name", os_info.GetName()).Add("Kernel", os_info.GetKernel()).Add("Version", os_info.GetVersion())
+					.Add("LittleEndian", static_cast<bool>(os_info.IsLittleEndian()));
+				cpu.Add("ModelName", cpu_info.GetModelName()).Add("Vendor", cpu_info.GetVendor()).Add("Architecture", cpu_info.GetArchitecture())
+					.Add("NumSockets", cpu_info.GetNumSockets()).Add("NumPhysicalCores", cpu_info.GetNumPhysicalCores())
+					.Add("NumLogicalCores", cpu_info.GetNumLogicalCores());
+				ram.Add("Total[B]", detail::getRAMPhysicalTotal());
+				system_info.Add("OS", os).Add("CPU", cpu).Add("RAM", ram);
+				cur_item.system_info = system_info.str();
+			}
 
-				OSInfo os_info;
-				CPUInfo cpu_info;
+			//stores the items of a database that are not stored yet, returns the index of its last one (the database itself)
+			uint64_t copy_history(const std::string& input_path, std::map<std::vector<uint8_t>, uint64_t>& stored)
+			{
+				MetadataReader input_metadata_reader(input_path, false);
+				const auto input_archive = get_archive_from_metadata_reader(input_metadata_reader);
+				const auto input_stream_id = input_archive->get_stream_id(stream_names::HISTORY);
+				if (input_stream_id == -1)
+					return HistoryItem::Input::NoItem;
 
-				//os_info.
-				std::string system_info;
-				system_info += "{\n";
+				std::vector<uint64_t> new_ids; //of the items of the input
+				std::vector<uint8_t> serialized;
+				uint64_t meta;
+				while (input_archive->get_part(input_stream_id, serialized, meta))
+				{
+					HistoryItem item;
+					item.load(serialized);
+					for (auto& input : item.inputs)
+						if (input.item != HistoryItem::Input::NoItem)
+							input.item = new_ids.at(input.item);
+					serialized.clear();
+					item.serialize(serialized);
 
-				system_info += "\t\"OS\":\n";
-				system_info += "\t{\n";
-				system_info += "\t\t\"Name\": \"" + os_info.GetName() + "\"\n";
-				system_info += "\t\t\"Kernel\": \"" + os_info.GetKernel() + "\"\n";
-				system_info += "\t\t\"Version\": \"" + os_info.GetVersion() + "\"\n";
-				system_info += "\t\t\"LittleEndian\": " + std::to_string(os_info.IsLittleEndian()) + "\n";
-
-				system_info += "\t}\n"; //OS
-
-				system_info += "\t\"CPU\":\n";
-				system_info += "\t{\n";
-				system_info += "\t\t\"ModelName\": \"" + cpu_info.GetModelName() + "\"\n";
-				system_info += "\t\t\"Vendor\": \"" + cpu_info.GetVendor() + "\"\n";
-				system_info += "\t\t\"Architecture\": \"" + cpu_info.GetArchitecture() + "\"\n";
-				system_info += "\t\t\"NumSockets\": " + std::to_string(cpu_info.GetNumSockets()) + "\n";
-				system_info += "\t\t\"NumPhysicalCores\": " + std::to_string(cpu_info.GetNumPhysicalCores()) + "\n";
-				system_info += "\t\t\"NumLogicalCores\": " + std::to_string(cpu_info.GetNumLogicalCores()) + "\n";
-
-				system_info += "\t}\n"; //CPU
-
-				system_info += "\t\"RAM\":\n";
-				system_info += "\t{\n";
-				system_info += "\t\t\"Total[B]\": " + std::to_string(detail::getRAMPhysicalTotal()) + "\n";
-
-				system_info += "\t}\n"; //RAM
-
-				system_info += "}\n";
-
-				cur_item.system_info = std::move(system_info);
+					const auto [it, is_new] = stored.try_emplace(serialized, stored.size());
+					if (is_new && !archive->add_part(stream_id, serialized))
+						throw std::runtime_error("Error rewriting history from " + input_path);
+					new_ids.push_back(it->second);
+				}
+				return new_ids.empty() ? HistoryItem::Input::NoItem : new_ids.back();
 			}
 
 		public:
-			//org_path - optional path to a database from which the current one is being created
-			HistoryWriter(archive_output_t* archive, const std::string& org_path):
+			//path - of the database being written
+			//created_from - optional paths of the databases from which the current one is being created; their histories are copied
+			HistoryWriter(archive_output_t* archive, const std::string& path, const std::vector<std::string>& created_from):
 				archive(archive),
 				stream_id(archive->register_stream(stream_names::HISTORY))
 			{
@@ -127,29 +123,18 @@ namespace kmcdb
 					throw std::runtime_error("Cannot create stream " + stream_names::HISTORY);
 
 				cur_item.open_time = get_cur_time();
+				cur_item.output = path;
 
 				//mkokot_TODO: by default false, because there are issues if for example multiple threads creates multiple kmcdbs at once and each is capturing
 				//maybe we can fix this somehow, but for now lets keep it turned off
 				CaptureStdCout(false);
 				CaptureStdCerr(false);
 
-				//if there were some history, rewrite it
-				if (!org_path.empty())
-				{
-					MetadataReader org_metadata_reader(org_path, false);
-					const auto org_archive = get_archive_from_metadata_reader(org_metadata_reader);
-
-					const auto org_history_stream_id = org_archive->get_stream_id(stream_names::HISTORY);
-					if (org_history_stream_id == -1)
-						throw std::runtime_error("Cannot find stream " + stream_names::HISTORY + " in " + org_path);
-
-					//mkokot_TODO: I assume a single part is a whole serialized history item... not the nicest solution but lets use it
-					std::vector<uint8_t> serialized;
-					uint64_t meta;
-					while (org_archive->get_part(org_history_stream_id, serialized, meta))
-						if (!archive->add_part(stream_id, serialized, meta))
-							throw std::runtime_error("Error rewriting history from " + org_path);
-				}
+				//the same item may come from many inputs (the same database given twice, or used to make many of them): stored once.
+				//Without this the history of a database made many times from itself would double each time
+				std::map<std::vector<uint8_t>, uint64_t> stored;
+				for (const auto& input_path : created_from)
+					cur_item.inputs.push_back({ input_path, copy_history(input_path, stored) });
 			}
 
 			void Finish()
@@ -237,19 +222,19 @@ namespace kmcdb
 		}
 	protected:
 
-		//path_created_from - optional path to a database from which the current one is being created
+		//created_from - optional paths to databases from which the current one is being created (for the history)
 		//sample_names - not obligatory but possible, if given must be of appropriate size
 		template<typename REPRESENTATION_CONFIG_T>
 		WriterBase(const Config& config,
 			const std::string& path,
 			detail::KmersRepresentation kmers_representation,
 			const REPRESENTATION_CONFIG_T& representation_config,
-			const std::string& path_created_from,
+			const std::vector<std::string>& created_from,
 			const std::vector<std::string>& sample_names
 			):
 			path(path),
 			metadata(config, detail::ToValueTypes<VALUE_T>(), kmers_representation, representation_config),
-			history_writer(open_archive(), path_created_from)
+			history_writer(open_archive(), path, created_from)
 		{
 			detail::IterateValues(VALUE_T{}, [&]<typename T>(auto idx, T& /*val*/)
 			{
@@ -296,6 +281,14 @@ namespace kmcdb
 		void AppendAdditionalInfo(const std::string& info)
 		{
 			history_writer.GetHistoryItem().info += info;
+		}
+
+		//for the history; program: name and version, config_json: a JSON object with the parameters of the run (see JsonObject);
+		//before Close
+		void SetRunInfo(const std::string& program, const std::string& config_json)
+		{
+			history_writer.GetHistoryItem().program = program;
+			history_writer.GetHistoryItem().config = config_json;
 		}
 
 		BIN_T* GetBin(uint32_t id)
@@ -382,7 +375,7 @@ namespace kmcdb
 			const Config& config,
 			const ConfigSortedPlain& representation_config,
 			const std::string& path,
-			const std::string& path_created_from = "",
+			const std::vector<std::string>& created_from = {},
 			const std::vector<std::string>& sample_names = {},
 			size_t max_part_size = 1ull << 20) :
 
@@ -391,7 +384,7 @@ namespace kmcdb
 				path,
 				detail::KmersRepresentation::SortedPlain,
 				representation_config,
-				path_created_from,
+				created_from,
 				sample_names)
 		{
 			bins.reserve(config.signature_config.num_bins);
@@ -419,7 +412,7 @@ namespace kmcdb
 			const Config& config,
 			const ConfigSortedWithLUT& representation_config,
 			const std::string& path,
-			const std::string& path_created_from = "",
+			const std::vector<std::string>& created_from = {},
 			const std::vector<std::string>& sample_names = {}
 			) :
 			WriterBase<VALUE_T, BIN_T>(
@@ -427,7 +420,7 @@ namespace kmcdb
 				path,
 				detail::KmersRepresentation::SortedWithLUT,
 				representation_config,
-				path_created_from,
+				created_from,
 				sample_names)
 		{
 			bins.reserve(config.signature_config.num_bins);
@@ -460,7 +453,7 @@ namespace kmcdb
 			const Config& config,
 			const ConfigSortedWithLUT& representation_config,
 			const std::string& path,
-			const std::string& path_created_from = "",
+			const std::vector<std::string>& created_from = {},
 			const std::vector<std::string>& sample_names = {},
 			size_t max_part_size = 1ull << 23) :
 			WriterBase<VALUE_T, BIN_T>(
@@ -468,7 +461,7 @@ namespace kmcdb
 				path,
 				detail::KmersRepresentation::SortedWithLUT,
 				representation_config,
-				path_created_from,
+				created_from,
 				sample_names)
 		{
 			bins.reserve(config.signature_config.num_bins);
