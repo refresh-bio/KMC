@@ -1019,13 +1019,12 @@ KMC::Stage2Results CKMC<SIZE>::ProcessSmallKOptimization_Stage2()
 		{
 			//mkokot_TODO: I have similar code in this file, maybe extract to some commont function, like init_kmcdb,
 			//but here Im using WriterSortedWithLUT, and in the other place WriterSortedWithLUTRaw, so maybe it is not worth it
-			kmcdb::Config config;
 			kmcdb::ConfigSortedWithLUT representation_config;
 			representation_config.lut_prefix_len = Params.lut_prefix_len;
-			config.kmer_len = Params.kmer_len;
-			config.num_bins = 1; // for small k opt we have only one bin
-
-			config.num_bytes_single_value = { calc_counter_size(Params.cutoff_max, Params.counter_max) };
+			const kmcdb::SignatureConfig signature_config(Params.kmer_len, 1, 0,
+				kmcdb::SignatureSelectionScheme::HashMinimizer, kmcdb::SignatureToBinMapping::Modulo,
+				Params.both_strands ? kmcdb::Canonicalization::Lexi : kmcdb::Canonicalization::Dont);
+			const kmcdb::Config config(signature_config, 1, { calc_counter_size(Params.cutoff_max, Params.counter_max) }, kmcdb::ValuesLayout::Plain, 0);
 			Queues.kmcdb_writer_small_k_opt = std::make_unique<kmcdb::WriterSortedWithLUT<uint64_t>>(
 				config,
 				representation_config,
@@ -1358,13 +1357,12 @@ template <unsigned SIZE> KMC::Stage1Results CKMC<SIZE>::ProcessStage1_impl()
 
 	if (Params.output_type == KMC::OutputFileType::KMCDB && !Params.without_output)
 	{
-		kmcdb::Config config;
 		kmcdb::ConfigSortedWithLUT representation_config;
 		representation_config.lut_prefix_len = std::numeric_limits<uint64_t>::max(); //unknow yet, will be overriden when determined
-		config.kmer_len = Params.kmer_len;
-		config.num_bins = Params.n_bins;
-
-		config.num_bytes_single_value = { calc_counter_size(Params.cutoff_max, Params.counter_max) };
+		const kmcdb::SignatureConfig signature_config(Params.kmer_len, static_cast<uint64_t>(Params.n_bins), static_cast<uint64_t>(Params.signature_len),
+			kmcdb::SignatureSelectionScheme::HashMinimizer, kmcdb::SignatureToBinMapping::Modulo,
+			Params.both_strands ? kmcdb::Canonicalization::Lexi : kmcdb::Canonicalization::Dont);
+		const kmcdb::Config config(signature_config, 1, { calc_counter_size(Params.cutoff_max, Params.counter_max) }, kmcdb::ValuesLayout::Plain, 0);
 		Queues.kmcdb_writer = std::make_unique<kmcdb::WriterSortedWithLUTRaw<uint64_t>>(
 			config,
 			representation_config,

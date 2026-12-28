@@ -328,24 +328,25 @@ bool CSmallKCompleter::CompleteKMCDBFormat(CSmallKBuf<COUNTER_TYPE> results)
 
 	kmcdb::CKmer<1> kmer;
 
-	for (kmer.data = 0; kmer.data < (1ull << 2 * kmer_len); ++kmer.data)
+	for (uint64 idx = 0; idx < (1ull << 2 * kmer_len); ++idx)
 	{
-		if (results.buf[kmer.data]) //k-mer exists
+		if (results.buf[idx]) //k-mer exists
 		{
 			++n_unique;
 
-			if (results.buf[kmer.data] < cutoff_min)
+			if (results.buf[idx] < cutoff_min)
 				++n_cutoff_min;
-			else if (results.buf[kmer.data] > (uint64)cutoff_max)
+			else if (results.buf[idx] > (uint64)cutoff_max)
 				++n_cutoff_max;
 			else
 			{
 				if (!this->without_output)
 				{
-					if (results.buf[kmer.data] > (uint64)counter_max)
-						results.buf[kmer.data] = (COUNTER_TYPE)counter_max;
+					if (results.buf[idx] > (uint64)counter_max)
+						results.buf[idx] = (COUNTER_TYPE)counter_max;
 
-					bin->AddKmer(kmer, &results.buf[kmer.data]);
+					kmer.data = idx << (64 - 2 * kmer_len); //k-mers of kmcdb are left aligned
+					bin->AddKmer(kmer, &results.buf[idx]);
 				}
 			}
 		}

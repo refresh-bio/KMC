@@ -151,7 +151,7 @@ $(LIB_ZLIB):
 	cd 3rd_party/zlib-ng-compat && cmake -DCMAKE_CXX_COMPILER=$(CXX) -DCMAKE_C_COMPILER=$(CC) -B build-g++/zlib-ng -S . -DZLIB_COMPAT=ON -DWITH_GZFILEOP=ON; cmake --build build-g++/zlib-ng --config Release
 
 $(KMC_CLI_OBJS) $(KMC_CORE_OBJS) $(KMC_DUMP_OBJS) $(KMC_API_OBJS) $(KFF_OBJS) $(KMC_TOOLS_OBJS): %.o: %.cpp
-	$(CXX) $(CFLAGS) -I $(KMCDB_DIR) -c $< -o $@
+	$(CXX) $(CFLAGS) -I $(KMCDB_DIR) -I $(KMCDB_DIR)/libs -c $< -o $@
 
 $(KMC_MAIN_DIR)/raduls_sse2.o: $(KMC_MAIN_DIR)/raduls_sse2.cpp
 	$(CXX) $(CFLAGS) -msse2 -c $< -o $@

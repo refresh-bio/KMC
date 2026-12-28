@@ -221,7 +221,22 @@
     <ClInclude Include="..\kmcdb\capture_sys_hw_cmd.h">
       <Filter>kmcdb</Filter>
     </ClInclude>
-    <ClInclude Include="..\kmcdb\hashers.h">
+    <ClInclude Include="..\kmcdb\counts_histogram.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\signature_to_bin.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\positional_file.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\defs.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\prefetch.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\math\lib\div_mod.h">
       <Filter>kmcdb</Filter>
     </ClInclude>
     <ClInclude Include="..\kmcdb\kmcdb.h">

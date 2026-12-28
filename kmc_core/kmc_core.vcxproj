@@ -75,14 +75,14 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>true</LinkIncremental>
-    <IncludePath>..\kmcdb;../3rd_party/zlib-ng-compat/build-vs/;$(VC_IncludePath);$(WindowsSDK_IncludePath);</IncludePath>
+    <IncludePath>..\kmcdb;..\kmcdb\libs;../3rd_party/zlib-ng-compat/build-vs/;$(VC_IncludePath);$(WindowsSDK_IncludePath);</IncludePath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <LinkIncremental>false</LinkIncremental>
-    <IncludePath>..\kmcdb;../3rd_party/zlib-ng-compat/build-vs/;$(IncludePath)</IncludePath>
+    <IncludePath>..\kmcdb;..\kmcdb\libs;../3rd_party/zlib-ng-compat/build-vs/;$(IncludePath)</IncludePath>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnabled>false</VcpkgEnabled>
@@ -175,7 +175,7 @@
     <ClInclude Include="..\kmcdb\bin_writers.h" />
     <ClInclude Include="..\kmcdb\capture_ostream.h" />
     <ClInclude Include="..\kmcdb\capture_sys_hw_cmd.h" />
-    <ClInclude Include="..\kmcdb\hashers.h" />
+    <ClInclude Include="..\kmcdb\counts_histogram.h" />
     <ClInclude Include="..\kmcdb\kmcdb.h" />
     <ClInclude Include="..\kmcdb\kmer.h" />
     <ClInclude Include="..\kmcdb\kmer_to_bin_id.h" />
@@ -191,11 +191,16 @@
     <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\output_file_buffered.h" />
     <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\output_file_unbuffered.h" />
     <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\output_stdout_memory.h" />
+    <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\positional_file.h" />
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\defs.h" />
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\prefetch.h" />
+    <ClInclude Include="..\kmcdb\libs\refresh\math\lib\div_mod.h" />
     <ClInclude Include="..\kmcdb\libs\refresh\serialization\lib\serialization.h" />
     <ClInclude Include="..\kmcdb\metadata.h" />
     <ClInclude Include="..\kmcdb\metadata_reader.h" />
     <ClInclude Include="..\kmcdb\mmer.h" />
     <ClInclude Include="..\kmcdb\readers.h" />
+    <ClInclude Include="..\kmcdb\signature_to_bin.h" />
     <ClInclude Include="..\kmcdb\stream_names.h" />
     <ClInclude Include="..\kmcdb\utils.h" />
     <ClInclude Include="..\kmcdb\writers.h" />

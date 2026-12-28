@@ -230,7 +230,7 @@ public:
 		rev >>= 2;
 		rev += (3 - (uint64_t)symb) << (len * 2 - 2);
 
-		current_hash = refresh::hash::MurMurSeeded<uint64_t>{}(MIN(str, rev));
+		current_hash = refresh::hash::MurMurSeeded<uint32_t>{}(MIN(str, rev));
 	}
 	inline uint64_t get() const {
 		return current_hash;
