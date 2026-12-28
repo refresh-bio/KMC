@@ -1,6 +1,7 @@
 #ifndef WRITERS_H_
 #define WRITERS_H_
 #include "bin_writers.h"
+#include "counts_histogram.h"
 #include "capture_ostream.h"
 #include "capture_sys_hw_cmd.h"
 #include <iostream>
@@ -207,9 +208,10 @@ namespace kmcdb
 		bool is_closed = false;
 		
 	protected:
+		archive_output_t archive;
+		//after archive, so destroyed before it: if Close failed, the destructors of bins that are not closed yet still write
 		std::vector<std::unique_ptr<BIN_T>> bins{};
 
-		archive_output_t archive;
 		detail::Metadata metadata;
 
 	private:
@@ -218,15 +220,17 @@ namespace kmcdb
 		archive_output_t* open_archive()
 		{
 			archive_output_t::params_t archive_params;
+			//kmcdb does not use the metadata of parts (they are always 0). Without them a part (or a piece of it) is one read of the file,
+			//with them a second, small read is needed first
 			archive_params.archive_version = 2;
 			archive_params.parts_metadata_empty = true;
-			archive_params.parts_metadata_fixed_size = true;
 			//mkokot_TODO: rozwazyc czy wyeksponowac mozliwosc wyboru:
 			//  -  czy buforowane czy niebuforowane
 			//  -  czy z reopen czy bez
 			//if (!archive.open_file_unbuffered(path, false, archive_params))
 			//if (!archive.open_file_low_level(path))
-			if (!archive.open_file_low_level_threaded(path))
+			//32 MiB and 8: the defaults of the archive (size of a buffer and number of buffers waiting for the writing thread)
+			if (!archive.open_file_low_level_threaded(path, 32 << 20, 8, archive_params))
 				throw std::runtime_error("Cannot open file " + path);
 
 			return &archive;
@@ -244,6 +248,7 @@ namespace kmcdb
 			const std::vector<std::string>& sample_names
 			):
 			path(path),
+			metadata(config, detail::ToValueTypes<VALUE_T>(), kmers_representation, representation_config),
 			history_writer(open_archive(), path_created_from)
 		{
 			detail::IterateValues(VALUE_T{}, [&]<typename T>(auto idx, T& /*val*/)
@@ -254,12 +259,6 @@ namespace kmcdb
 						throw std::runtime_error("For float/double VALUE_T num_bytes_single_value must be sizeof(VALUE_T)");
 				}
 			});
-
-			metadata.config = config;
-			metadata.representation_config = representation_config;
-
-			metadata.value_types = detail::ToValueTypes<VALUE_T>();
-			metadata.kmers_representation = kmers_representation;
 
 			//store sample names
 			if (!sample_names.empty())
@@ -314,6 +313,28 @@ namespace kmcdb
 		}
 
 
+		//histograms of one kind: one for each sample (see counts_histogram.h); once for each kind, before Close
+		void SetCountsHistograms(const std::vector<CountsHistogram>& histograms)
+		{
+			if (is_closed)
+				throw std::runtime_error("SetCountsHistograms after Close");
+			if (histograms.empty())
+				return;
+			const CountsHistogramKind kind = histograms.front().kind;
+			for (const auto& histogram : histograms)
+				if (histogram.kind != kind)
+					throw std::runtime_error("SetCountsHistograms: histograms of different kinds");
+			const std::string& stream_name = stream_names::counts_histogram(kind);
+			if (archive.get_stream_id(stream_name) != -1)
+				throw std::runtime_error("SetCountsHistograms called twice for the " + to_string(kind) + " histograms");
+			const int histogram_stream_id = archive.register_stream(stream_name);
+			if (histogram_stream_id == -1)
+				throw std::runtime_error("Cannot create stream " + stream_name);
+			for (const auto& histogram : histograms)
+				if (!archive.add_part(histogram_stream_id, detail::serialize_counts_histogram(histogram)))
+					throw std::runtime_error("Cannot store the histogram of counts");
+		}
+
 		//dtor will also close, but the possible exceptions will be silenced
 		//having this method the caller may catch the exception and handle it
 		void Close()
@@ -333,7 +354,9 @@ namespace kmcdb
 			if (!res)
 				throw std::runtime_error("Cannot store metadata");
 
-			archive.close();
+			//writes the last buffers, so here a full disk may be noticed
+			if (!archive.close())
+				throw std::runtime_error("Cannot write file " + path);
 		}
 		~WriterBase() noexcept
 		{
@@ -371,12 +394,12 @@ namespace kmcdb
 				path_created_from,
 				sample_names)
 		{
-			bins.reserve(config.num_bins);
-			for (uint64_t i = 0; i < config.num_bins; ++i)
+			bins.reserve(config.signature_config.num_bins);
+			for (uint64_t i = 0; i < config.signature_config.num_bins; ++i)
 				bins.emplace_back(std::make_unique<BinWriterSortedPlain<VALUE_T>>(
 					i,
 					&archive,
-					config.kmer_len,
+					config.signature_config.kmer_len,
 					config.num_samples,
 					config.num_bytes_single_value,
 					max_part_size));
@@ -407,12 +430,12 @@ namespace kmcdb
 				path_created_from,
 				sample_names)
 		{
-			bins.reserve(config.num_bins);
-			for (uint64_t i = 0; i < config.num_bins; ++i)
+			bins.reserve(config.signature_config.num_bins);
+			for (uint64_t i = 0; i < config.signature_config.num_bins; ++i)
 				bins.emplace_back(std::make_unique<BinWriterSortedWithLUTRaw<VALUE_T>>(
 					i,
 					&archive,
-					config.kmer_len,
+					config.signature_config.kmer_len,
 					config.num_samples,
 					representation_config.lut_prefix_len,
 					config.num_bytes_single_value));
@@ -448,12 +471,12 @@ namespace kmcdb
 				path_created_from,
 				sample_names)
 		{
-			bins.reserve(config.num_bins);
-			for (uint64_t i = 0; i < config.num_bins; ++i)
+			bins.reserve(config.signature_config.num_bins);
+			for (uint64_t i = 0; i < config.signature_config.num_bins; ++i)
 				bins.emplace_back(std::make_unique<BinWriterSortedWithLUT<VALUE_T>>(
 					i,
 					&archive,
-					config.kmer_len,
+					config.signature_config.kmer_len,
 					config.num_samples,
 					representation_config.lut_prefix_len,
 					config.num_bytes_single_value, max_part_size));

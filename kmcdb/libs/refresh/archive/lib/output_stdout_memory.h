@@ -91,11 +91,9 @@ namespace refresh
 
 				for (size_t i = 0; i < n_bytes; ++i)
 				{
-					put((uint8_t)(x & 0xffull));
+					put((uint8_t)(x & 0xffull));			// updates f_size
 					x >>= 8;
 				}
-
-				f_size += n_bytes;
 
 				return n_bytes;
 			}
@@ -125,9 +123,7 @@ namespace refresh
 			// *******************************************************************************************
 			virtual bool close() final
 			{
-				fflush(stdout);
-
-				return true;
+				return fflush(stdout) == 0;
 			}
 
 			// *******************************************************************************************
@@ -214,9 +210,7 @@ namespace refresh
 					if (!flush_buffer())
 						return false;
 				
-				fflush(stdout);
-
-				return true;
+				return fflush(stdout) == 0;
 			}
 
 			// *******************************************************************************************
@@ -228,7 +222,7 @@ namespace refresh
 
 				if (buffer.size() == buffer_size)
 					if (!flush_buffer())
-						return true;
+						return false;
 
 				return true;
 			}

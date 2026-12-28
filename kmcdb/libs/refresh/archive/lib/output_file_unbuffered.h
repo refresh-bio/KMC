@@ -3,6 +3,8 @@
 #include "output_common.h"
 #include "io_utils.h"
 
+#include <string>
+
 namespace refresh
 {
 	namespace io
@@ -20,7 +22,7 @@ namespace refresh
 			output_file_unbuffered(const std::string &file_name) :
 				output_common()
 			{
-				f = fopen(file_name.c_str(), "wb");
+				f = refresh::io::fopen(file_name, "wb");
 
 				active = f != nullptr;
 			}
@@ -37,9 +39,10 @@ namespace refresh
 			{
 				if (f)
 				{
-					if (fclose(f) != 0)
+					FILE* to_close = f;
+					f = nullptr;			// fclose() releases the stream even if it fails
+					if (std::fclose(to_close) != 0)
 						return false;
-					f = nullptr;
 				}
 
 				active = false;
@@ -81,6 +84,7 @@ namespace refresh
 						return 0;
 
 					x >>= 8;
+					++f_size;
 				}
 
 				return n_bytes;
@@ -121,7 +125,7 @@ namespace refresh
 				// In out-of-transaction state file must be closed
 				assert(f == nullptr);
 
-				f = fopen(file_name.c_str(), "ab");
+				f = refresh::io::fopen(file_name, "ab");
 				if (!f)
 					return false;
 
@@ -140,9 +144,10 @@ namespace refresh
 				assert(f != nullptr);
 
 				in_transaction = false;
-				if (fclose(f) != 0)
+				FILE* to_close = f;
+				f = nullptr;			// fclose() releases the stream even if it fails
+				if (std::fclose(to_close) != 0)
 					return false;
-				f = nullptr;
 
 				return true;
 			};

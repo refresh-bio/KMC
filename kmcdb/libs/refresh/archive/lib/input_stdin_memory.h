@@ -5,7 +5,11 @@
 #include <io.h>
 #endif
 
+#include <algorithm>
 #include <vector>
+#include <filesystem>
+#include <string>
+#include <utility>
 
 #include "input_common.h"
 #include "io_utils.h"
@@ -100,6 +104,17 @@ namespace refresh
 
 				return true;
 			}
+
+			// *******************************************************************************************
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const final
+			{
+				if (!active || pos > f_size || size > f_size - pos)
+					return false;
+
+				std::copy_n(buffer.data() + pos, size, ptr);
+
+				return true;
+			}
 		};
 
 		// *******************************************************************************************
@@ -130,7 +145,7 @@ namespace refresh
 						break;
 					}
 
-					to_read = (size_t)(to_read * mult_factor);
+					buffer.resize((size_t)(buffer.size() * mult_factor));
 				}
 
 				f_size = buffer.size();
@@ -144,6 +159,8 @@ namespace refresh
 #ifdef _WIN32
 				int res = _setmode(_fileno(stdin), _O_BINARY);
 				active = res != -1;
+#else
+				active = true;
 #endif
 
 				if(active)
@@ -176,7 +193,7 @@ namespace refresh
 			// *******************************************************************************************
 			input_memory(std::vector<uint8_t> &&data) : input_all_buffered()
 			{
-				buffer = move(data);
+				buffer = std::move(data);
 				f_size = buffer.size();
 				f_pos = 0;
 
@@ -204,7 +221,7 @@ namespace refresh
 					return;
 
 				buffer.resize(std::filesystem::file_size(fp));
-				FILE* f = fopen(file_name.c_str(), "rb");
+				FILE* f = refresh::io::fopen(file_name, "rb");
 
 				if (!f)
 					return;

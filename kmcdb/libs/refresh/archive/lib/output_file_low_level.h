@@ -13,8 +13,13 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <new>
+#include <utility>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX		// no min and max macros
+#endif
 #include <windows.h>
 #include <malloc.h> 
 #else // Linux, MacOS
@@ -35,6 +40,55 @@ namespace refresh
 		using FileHandleType = int;
 		const FileHandleType INVALID_HANDLE = -1;
 #endif
+
+		// *******************************************************************************************
+		// Sets the size of a closed file (removes the padding of the last block)
+		inline bool truncate_file(const std::string& file_name, const size_t size)
+		{
+#ifdef _WIN32
+			// Windows
+			HANDLE handle = CreateFileA(
+				file_name.c_str(),
+				GENERIC_WRITE,
+				0,
+				NULL,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL, // Buffered mode
+				NULL
+			);
+
+			if (handle == INVALID_HANDLE_VALUE)
+				return false;
+
+			LARGE_INTEGER new_size;
+			new_size.QuadPart = static_cast<LONGLONG>(size);
+
+			bool ok = SetFilePointerEx(handle, new_size, NULL, FILE_BEGIN) && SetEndOfFile(handle);
+			ok &= CloseHandle(handle) != 0;
+
+			return ok;
+#else
+			// Linux, macOS
+			int fd = ::open(file_name.c_str(), O_WRONLY);
+			if (fd < 0)
+				return false;
+
+			struct stat st;
+			bool ok = true;
+
+			// Devices, pipes, etc. have no size to be set
+			if (fstat(fd, &st) != 0 || S_ISREG(st.st_mode))
+				if (ftruncate(fd, static_cast<off_t>(size)) != 0)
+				{
+					perror("ftruncate");
+					ok = false;
+				}
+
+			ok &= ::close(fd) == 0;
+
+			return ok;
+#endif
+		}
 
 		// *******************************************************************************************
 		// 
@@ -100,7 +154,7 @@ namespace refresh
 				// Linux, macOS
 #ifdef __APPLE__
 				// macOS - F_NOCACHE must be set after open
-				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT, 0644);
+				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 /*				if (file_handle != INVALID_HANDLE) {
 					if (fcntl(file_handle, F_NOCACHE, 1) == -1) {
 //						Warning: Impossible to set F_NOCACHE
@@ -109,7 +163,7 @@ namespace refresh
 #else 
 				// Linux - O_DIRECT
 //				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_DIRECT, 0644);
-				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT, 0644);
+				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 #endif
 				if (file_handle == INVALID_HANDLE) {
 					perror("open");
@@ -172,6 +226,18 @@ namespace refresh
 				return true;
 			}
 
+			// *******************************************************************************************
+			bool flush_full_buffer()
+			{
+				if (!write_block_to_file(buffer, buffer_size))
+					return false;
+
+				file_size_on_disk += buffer_size;
+				buffer_offset = 0;
+
+				return true;
+			}
+
 		public:
 			// *******************************************************************************************
 			output_file_low_level(const std::string& file_name, size_t buffer_size) :
@@ -188,7 +254,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			~output_file_low_level()
+			virtual ~output_file_low_level()
 			{
 				close();
 				free_buffer();
@@ -219,84 +285,58 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool close() 
+			virtual bool close() final
 			{
 				if (!active)
 					return false;
 
 				size_t bytes_to_flush = (buffer_offset + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 
+				bool ok = true;
+
 				if (bytes_to_flush != 0)
 				{
-					write_block_to_file(buffer, bytes_to_flush);
-					file_size_on_disk += buffer_offset;
+					if (write_block_to_file(buffer, bytes_to_flush))
+						file_size_on_disk += buffer_offset;
+					else
+						ok = false;
 				}
 
 #ifdef _WIN32
-				CloseHandle(file_handle);
+				ok &= CloseHandle(file_handle) != 0;
 #else
-				::close(file_handle);
+				ok &= ::close(file_handle) == 0;
 #endif
 
 				// Truncate file to actual size
 				if (bytes_to_flush != 0)
 				{
-#ifdef _WIN32
-					// Windows
-					HANDLE hFile_trim = CreateFileA(
-						file_name.c_str(),
-						GENERIC_WRITE,
-						0,
-						NULL,
-						OPEN_EXISTING, 
-						FILE_ATTRIBUTE_NORMAL, // Buffered mode
-						NULL
-					);
-
-					if (hFile_trim != INVALID_HANDLE_VALUE) {
-						LONG high_size = (LONG)(file_size_on_disk >> 32);
-						DWORD low_size = (DWORD)file_size_on_disk;
-
-						if (SetFilePointer(hFile_trim, low_size, &high_size, FILE_BEGIN) != INVALID_SET_FILE_POINTER || GetLastError() == NO_ERROR)
-							SetEndOfFile(hFile_trim);
-						CloseHandle(hFile_trim);
-					}
-#else 
-					// Linux, macOS
-					int fd_trim = ::open(file_name.c_str(), O_WRONLY);
-					if (fd_trim != INVALID_HANDLE) 
-					{
-						if(ftruncate(fd_trim, file_size_on_disk) != 0)
-							perror("ftruncate");
-						::close(fd_trim);
-					}
-#endif
+					ok &= truncate_file(file_name, file_size_on_disk);
 				}
 
 				active = false;
 
-				return true;
+				return ok;			// To tell if writing was successful
 			}
 
 			// *******************************************************************************************
-			virtual bool put(const uint8_t c) 
+			virtual bool put(const uint8_t c) final
 			{
+				// Full buffer means that the previous write failed
+				if (buffer_offset == buffer_size && !flush_full_buffer())
+					return false;
+
 				buffer[buffer_offset++] = c;
+				++f_size;
 
 				if (buffer_offset == buffer_size)
-				{
-					if(!write_block_to_file(buffer, buffer_size))
-						return false;
-
-					file_size_on_disk += buffer_size;
-					buffer_offset = 0;
-				}
+					return flush_full_buffer();
 
 				return true;
 			}
 
 			// *******************************************************************************************
-			virtual size_t write(const uint8_t* ptr, const size_t n_bytes) 
+			virtual size_t write(const uint8_t* ptr, const size_t n_bytes) final
 			{
 				uint8_t* local_ptr = const_cast<uint8_t*>(ptr);
 				size_t bytes_to_write = 0;
@@ -334,11 +374,13 @@ namespace refresh
 					}
 				}
 
+				f_size += n_bytes;
+
 				return n_bytes;
 			}
 
 			// *******************************************************************************************
-			virtual size_t write_uint(const uint64_t val, const size_t n_bytes) 
+			virtual size_t write_uint(const uint64_t val, const size_t n_bytes) final
 			{
 				uint64_t x = val;
 
@@ -485,7 +527,7 @@ namespace refresh
 				// Linux, macOS
 #ifdef __APPLE__
 				// macOS - F_NOCACHE must be set after open
-				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT, 0644);
+				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 				/*				if (file_handle != INVALID_HANDLE) {
 									if (fcntl(file_handle, F_NOCACHE, 1) == -1) {
 				//						Warning: Impossible to set F_NOCACHE
@@ -494,7 +536,7 @@ namespace refresh
 #else 
 				// Linux - O_DIRECT
 //				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_DIRECT, 0644);
-				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT, 0644);
+				file_handle = ::open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 #endif
 				if (file_handle == INVALID_HANDLE) {
 					perror("open");
@@ -646,7 +688,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			~output_file_low_level_threaded()
+			virtual ~output_file_low_level_threaded()
 			{
 				try
 				{
@@ -665,7 +707,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool close()
+			virtual bool close() final
 			{
 				if (!active)
 					return false;
@@ -687,36 +729,7 @@ namespace refresh
 				// Truncate file to actual size
 				if (writing_ok.load() && need_to_flush)
 				{
-#ifdef _WIN32
-					// Windows
-					HANDLE hFile_trim = CreateFileA(
-						file_name.c_str(),
-						GENERIC_WRITE,
-						0,
-						NULL,
-						OPEN_EXISTING,
-						FILE_ATTRIBUTE_NORMAL, // Buffered mode
-						NULL
-					);
-
-					if (hFile_trim != INVALID_HANDLE_VALUE) {
-						LONG high_size = (LONG)(file_size_on_disk >> 32);
-						DWORD low_size = (DWORD)file_size_on_disk;
-
-						if (SetFilePointer(hFile_trim, low_size, &high_size, FILE_BEGIN) != INVALID_SET_FILE_POINTER || GetLastError() == NO_ERROR)
-							SetEndOfFile(hFile_trim);
-						CloseHandle(hFile_trim);
-					}
-#else 
-					// Linux, macOS
-					int fd_trim = ::open(file_name.c_str(), O_WRONLY);
-					if (fd_trim != INVALID_HANDLE)
-					{
-						if (ftruncate(fd_trim, file_size_on_disk) != 0)
-							perror("ftruncate");
-						::close(fd_trim);
-					}
-#endif
+					writing_ok = truncate_file(file_name, file_size_on_disk);
 				}
 
 				active = false;
@@ -725,7 +738,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool put(const uint8_t c)
+			virtual bool put(const uint8_t c) final
 			{
 				if (writing_ok.load() == false)
 				{
@@ -734,6 +747,7 @@ namespace refresh
 				}
 
 				buffer[buffer_offset++] = c;
+				++f_size;
 
 				if (buffer_offset == buffer_size)
 					put_buffer_to_queue();
@@ -742,7 +756,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual size_t write(const uint8_t* ptr, const size_t n_bytes)
+			virtual size_t write(const uint8_t* ptr, const size_t n_bytes) final
 			{
 				uint8_t* local_ptr = const_cast<uint8_t*>(ptr);
 				size_t bytes_to_write = n_bytes;
@@ -761,13 +775,18 @@ namespace refresh
 				}
 
 				if(!writing_ok.load())
+				{
 					write_queue.stop();
+					return 0;
+				}
 
-				return writing_ok ? n_bytes : 0;
+				f_size += n_bytes;
+
+				return n_bytes;
 			}
 
 			// *******************************************************************************************
-			virtual size_t write_uint(const uint64_t val, const size_t n_bytes)
+			virtual size_t write_uint(const uint64_t val, const size_t n_bytes) final
 			{
 				uint64_t x = val;
 

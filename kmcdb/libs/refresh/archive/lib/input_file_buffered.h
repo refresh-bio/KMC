@@ -1,8 +1,12 @@
 #pragma once
 
 #include <cstring> //memcpy
+#include <filesystem>
+#include <vector>
 
 #include "input_common.h"
+#include "io_utils.h"
+#include "positional_file.h"
 
 namespace refresh
 {
@@ -12,6 +16,7 @@ namespace refresh
 		{
 		protected:
 			FILE* f{};
+			positional_file pos_file;		// for read_at()
 
 			size_t buffer_size{};
 			std::vector<uint8_t> buffer;
@@ -36,9 +41,12 @@ namespace refresh
 				if (f_size < buffer_size)
 					buffer_size = f_size;
 
-				f = fopen(file_name.c_str(), "rb");
+				f = refresh::io::fopen(file_name, "rb");
 
-				active = f != nullptr;
+				active = f != nullptr && pos_file.attach(f, file_name);
+
+				if (!active)
+					return;
 
 				buffer.resize(buffer_size);
 				buffer_filled = refresh::io::fread(buffer.data(), 1, buffer.size(), f);
@@ -53,13 +61,16 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool close()
+			virtual bool close() final
 			{
+				pos_file.close();
+
 				if (f)
 				{
-					if (std::fclose(f) != 0)
+					FILE* to_close = f;
+					f = nullptr;			// fclose() releases the stream even if it fails
+					if (std::fclose(to_close) != 0)
 						return false;
-					f = nullptr;
 				}
 
 				active = false;
@@ -68,7 +79,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool get(uint8_t& x)
+			virtual bool get(uint8_t& x) final
 			{
 				if (buffer_pos < buffer_filled)
 				{
@@ -95,7 +106,7 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual bool read_uint(const int no_bytes, uint64_t& x)
+			virtual bool read_uint(const int no_bytes, uint64_t& x) final
 			{
 				uint64_t shift = 0;
 				x = 0;
@@ -114,7 +125,7 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual size_t read(uint8_t* ptr, size_t size)
+			virtual size_t read(uint8_t* ptr, size_t size) final
 			{
 				if (before_buffer_bytes + buffer_pos + size > f_size)
 					size = f_size - (before_buffer_bytes + buffer_pos);
@@ -150,14 +161,14 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual bool eof() const
+			virtual bool eof() const final
 			{
 //				return before_buffer_bytes + buffer_pos >= f_pos;			// !!! Was it a bug ?
 				return before_buffer_bytes + buffer_pos >= f_size;
 			}
 			
 			// *******************************************************************************************
-			virtual bool seek(const size_t requested_pos)
+			virtual bool seek(const size_t requested_pos) final
 			{
 				if (requested_pos > f_size)
 					return false;
@@ -177,6 +188,15 @@ namespace refresh
 
 				return true;
 			}
+
+			// *******************************************************************************************
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const
+			{
+				if (pos > f_size || size > f_size - pos)
+					return false;
+
+				return pos_file.read_at(pos, ptr, size);
+			}
 		};
 
 		// *******************************************************************************************
@@ -194,6 +214,8 @@ namespace refresh
 				file_name(file_name),
 				in_transaction(false)
 			{
+				pos_file.close();
+
 				if (f)		// In reopen-mode file is closed after the openning
 				{
 					fclose(f);
@@ -206,16 +228,25 @@ namespace refresh
 			{}
 
 			// *******************************************************************************************
-			virtual bool start_transaction()
+			virtual bool start_transaction() final
 			{
 				if (in_transaction)
 					return false;
 
 				assert(f == nullptr);
 
-				f = fopen(file_name.c_str(), "rb");
+				f = refresh::io::fopen(file_name, "rb");
 				if (!f)
 					return false;
+
+				// The buffer still holds [before_buffer_bytes, before_buffer_bytes + buffer_filled), so the reopened file
+				// must continue right after it (seek() within the buffer does not move the file position)
+				if (refresh::io::fseek(f, static_cast<long long>(before_buffer_bytes + buffer_filled), SEEK_SET) != 0)
+				{
+					fclose(f);
+					f = nullptr;
+					return false;
+				}
 
 				in_transaction = true;
 
@@ -225,7 +256,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool stop_transaction()
+			virtual bool stop_transaction() final
 			{
 				if (!in_transaction)
 					return false;
@@ -233,11 +264,25 @@ namespace refresh
 				assert(f != nullptr);
 
 				in_transaction = false;
-				if (std::fclose(f) != 0)
+				FILE* to_close = f;
+				f = nullptr;			// fclose() releases the stream even if it fails
+				if (std::fclose(to_close) != 0)
 					return false;
-				f = nullptr;
 
 				return true;
+			}
+
+			// *******************************************************************************************
+			// The file of the sequential interface is open only inside transactions (of one thread), so each
+			// positional read opens the file for itself
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const final
+			{
+				if (pos > f_size || size > f_size - pos)
+					return false;
+
+				positional_file file;
+
+				return file.open(file_name) && file.read_at(pos, ptr, size);
 			}
 		};
 	}

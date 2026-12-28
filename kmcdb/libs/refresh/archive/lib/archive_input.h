@@ -16,11 +16,82 @@ namespace refresh
 	{
 		std::unique_ptr<refresh::io::input_common> input;
 
+		// Parts of all streams: parts of stream i are v_parts[v_parts_begin[i] .. v_parts_begin[i + 1])
+		std::vector<part_t> v_parts;
+		std::vector<size_t> v_parts_begin;
+
+		// State of sequential sub-part reads (get_sub_part), only for streams read in this way
+		struct sub_part_state_t {
+			size_t id{};
+			size_t offset{};
+			bool metadata_known{};			// false also inside a part, if its previous sub-parts were read concurrently
+			size_t metadata_size{};
+			uint64_t metadata{};
+		};
+		std::unordered_map<int, sub_part_state_t> m_sub_parts;
+
+		// *******************************************************************************************
+		size_t no_parts_impl(const int stream_id) const
+		{
+			return v_parts_begin[stream_id + 1] - v_parts_begin[stream_id];
+		}
+
+		// *******************************************************************************************
+		// Is the sequential read state at the end of the stream
+		bool no_more_parts(const int stream_id) const
+		{
+			return v_streams[stream_id].cur_id >= no_parts_impl(stream_id);
+		}
+
+		// *******************************************************************************************
+		const part_t& part_at(const int stream_id, const size_t part_id) const
+		{
+			return v_parts[v_parts_begin[stream_id] + part_id];
+		}
+
+		// *******************************************************************************************
+		// Size of the sub-part that will be read by the next get_sub_part(); the stream must have a next part
+		size_t next_sub_part_size(const int stream_id, const size_t max_sub_part_size) const
+		{
+			const auto p = m_sub_parts.find(stream_id);
+			const size_t offset = p == m_sub_parts.end() ? 0 : p->second.offset;
+
+			return std::min<size_t>(max_sub_part_size, part_at(stream_id, v_streams[stream_id].cur_id).size - offset);
+		}
+
+		// *******************************************************************************************
+		void reset_sub_part(const int stream_id)
+		{
+			if (!m_sub_parts.empty())
+				m_sub_parts.erase(stream_id);
+		}
+
 		// *******************************************************************************************
 		void unget_part(const int id)
 		{
 			if (v_streams[id].cur_id)
 				--v_streams[id].cur_id;
+		}
+
+		// *******************************************************************************************
+		// Everything that is known about the opened archive is removed (the lazy filter is a setting, so it stays)
+		void reset_archive()
+		{
+			input.reset();
+			params = params_t();
+
+			v_streams.clear();
+			rm_streams.clear();
+			vn_streams.clear();
+			v_parts.clear();
+			v_parts_begin.clear();
+			m_sub_parts.clear();
+
+			lazy_pending = false;
+			lazy_count = 0;
+			lazy_table.clear();
+			lazy_table.shrink_to_fit();
+			lazy_mask = 0;
 		}
 
 		// *******************************************************************************************
@@ -77,7 +148,11 @@ namespace refresh
 			readed += (nb = read(n_streams));
 			if (nb == 0)		return false;
 
-			v_streams.resize(n_streams, stream_t());
+			v_streams.resize(n_streams);
+			v_parts.reserve(n_streams);
+			v_parts_begin.assign(n_streams + 1, 0);
+			if (!lazy_filter)
+				rm_streams.reserve(2 * n_streams);
 
 			for (size_t i = 0; i < n_streams; ++i)
 			{
@@ -90,21 +165,39 @@ namespace refresh
 				readed += (nb = read(stream_second.metadata));
 				if (nb == 0)		return false;
 
-				stream_second.parts.resize(stream_second.cur_id);
 				for (size_t j = 0; j < stream_second.cur_id; ++j)
 				{
-					readed += (nb = read(stream_second.parts[j].offset));
+					part_t part;
+					readed += (nb = read(part.offset));
 					if (nb == 0)		return false;
-					readed += (nb = read(stream_second.parts[j].size));
+					readed += (nb = read(part.size));
 					if (nb == 0)		return false;
 
-					stream_second.total_size += stream_second.parts[j].size + 8;		// approximated (cannot check part metadata sizes w/o reading the archive)
-					stream_second.data_size += stream_second.parts[j].size;
+					stream_second.total_size += part.size + 8;		// approximated (cannot check part metadata sizes w/o reading the archive)
+					stream_second.data_size += part.size;
+
+					v_parts.emplace_back(part);
 				}
+				v_parts_begin[i + 1] = v_parts.size();
 
 				stream_second.cur_id = 0;
 
-				rm_streams[stream_second.stream_name] = i;
+				if(is_num_stream_name(stream_second.stream_name))
+				{
+					size_t num = get_num_from_stream_name(stream_second.stream_name);
+
+					if (num >= vn_streams.size())
+						vn_streams.resize(num * 3 / 2 + 16, empty_stream_id);
+
+					vn_streams[num] = i;
+				}
+				else if (lazy_filter && lazy_filter(stream_second.stream_name))
+				{
+					lazy_pending.store(true, std::memory_order_release);
+					++lazy_count;
+				}
+				else
+					rm_streams[stream_second.stream_name] = i;
 			}
 
 			// Optional params dictionary 
@@ -198,9 +291,11 @@ namespace refresh
 		{
 			auto& p = v_streams[stream_id];
 
-			input->seek(p.parts[p.cur_id].offset);
+			const auto& part = part_at(stream_id, p.cur_id);
 
-			if (p.parts[p.cur_id].size != 0)
+			input->seek(part.offset);
+
+			if (part.size != 0)
 			{
 				if (params.parts_metadata_empty)
 					metadata = 0;
@@ -222,15 +317,12 @@ namespace refresh
 				return true;
 			}
 
-			if (input->read(data, p.parts[p.cur_id].size) != p.parts[p.cur_id].size)
+			if (input->read(data, part.size) != part.size)
 				return false;
 
 			p.cur_id++;
 
-			p.sub_part_id = 0;
-			p.sub_part_offset = 0;
-			p.sub_part_metadata = 0;
-			p.sub_part_metadata_size = 0;
+			reset_sub_part(stream_id);
 
 			return true;
 		}
@@ -240,13 +332,16 @@ namespace refresh
 		{
 			auto& p = v_streams[stream_id];
 
-			if ((size_t)part_id >= p.parts.size())
+			(void)p;
+			if ((size_t)part_id >= no_parts_impl(stream_id))
 				return false;
 
-			if (!input->seek(p.parts[part_id].offset))
+			const auto& part = part_at(stream_id, part_id);
+
+			if (!input->seek(part.offset))
 				return false;
 
-			if (p.parts[part_id].size != 0)
+			if (part.size != 0)
 			{
 				if (params.parts_metadata_empty)
 					metadata = 0;
@@ -267,10 +362,156 @@ namespace refresh
 				return true;
 			}
 
-			if (input->read(data, p.parts[part_id].size) != p.parts[part_id].size)
+			if (input->read(data, part.size) != part.size)
 				return false;
 
 			return true;
+		}
+
+		// *******************************************************************************************
+		// Takes the next part of the stream (nothing is read) and moves the sequential read state after it.
+		// Only this needs the mutex in the concurrent reads of next parts.
+		bool take_part(const int stream_id, part_t& part)
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			if (stream_id < 0 || stream_id >= static_cast<int>(v_streams.size()))
+				return false;
+
+			auto& p = v_streams[stream_id];
+
+			if (p.cur_id >= no_parts_impl(stream_id))
+				return false;
+
+			part = part_at(stream_id, p.cur_id);
+
+			p.cur_id++;
+			reset_sub_part(stream_id);
+
+			return true;
+		}
+
+		// *******************************************************************************************
+		// Metadata of a (non-empty) part, with positional reads only (no shared state is modified)
+		bool read_part_metadata_at(const part_t& part, uint64_t& metadata, size_t& metadata_size) const
+		{
+			metadata = 0;
+
+			if (params.parts_metadata_empty)
+				metadata_size = 0;
+			else if (params.parts_metadata_fixed_size)
+			{
+				uint8_t buf[8];
+				if (!input->read_at(part.offset, buf, 8))
+					return false;
+
+				for (int i = 7; i >= 0; --i)
+					metadata = (metadata << 8) + buf[i];
+
+				metadata_size = 8;
+			}
+			else
+			{
+				uint8_t buf[9];
+				const size_t hdr_size = std::min<size_t>(sizeof(buf), input->file_size() - part.offset);
+
+				if (hdr_size == 0 || !input->read_at(part.offset, buf, hdr_size))
+					return false;
+
+				const size_t no_bytes = buf[0];
+				if (no_bytes + 1 > hdr_size)
+					return false;
+
+				for (size_t i = 1; i <= no_bytes; ++i)
+					metadata = (metadata << 8) + buf[i];
+
+				metadata_size = 1 + no_bytes;
+			}
+
+			return true;
+		}
+
+		// *******************************************************************************************
+		// Part read with positional reads only (no shared state is modified)
+		bool get_part_concurrent_impl(const part_t& part, uint8_t* data, uint64_t& metadata) const
+		{
+			metadata = 0;
+
+			if (part.size == 0)
+				return true;
+
+			size_t metadata_size;
+
+			if (!read_part_metadata_at(part, metadata, metadata_size))
+				return false;
+
+			return input->read_at(part.offset + metadata_size, data, part.size);
+		}
+
+		// *******************************************************************************************
+		// A sub-part taken from a stream, not read yet
+		struct taken_sub_part_t {
+			part_t part;
+			sub_part_state_t state;		// before the sub-part
+			size_t size{};
+		};
+
+		// *******************************************************************************************
+		// Takes the next sub-part of the stream (nothing is read) and moves the sequential read state after it.
+		// Only this needs the mutex in get_sub_part_concurrent().
+		bool take_sub_part(const int stream_id, const size_t max_sub_part_size, int& part_id, int& sub_part_id, bool& last_sub_part, taken_sub_part_t& taken)
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			if (stream_id < 0 || stream_id >= static_cast<int>(v_streams.size()))
+				return false;
+
+			auto& p = v_streams[stream_id];
+
+			if (p.cur_id >= no_parts_impl(stream_id))
+				return false;
+
+			auto& sp = m_sub_parts[stream_id];
+
+			taken.part = part_at(stream_id, p.cur_id);
+			taken.state = sp;
+			taken.size = std::min<size_t>(max_sub_part_size, taken.part.size - sp.offset);
+
+			part_id = static_cast<int>(p.cur_id);
+			sub_part_id = static_cast<int>(sp.id);
+			last_sub_part = sp.offset + taken.size == taken.part.size;
+
+			if (last_sub_part)
+			{
+				p.cur_id++;
+				sp = sub_part_state_t{};
+			}
+			else
+			{
+				sp.id++;
+				sp.offset += taken.size;
+			}
+
+			return true;
+		}
+
+		// *******************************************************************************************
+		// Read of a taken sub-part with positional reads only (no shared state is modified)
+		bool get_sub_part_concurrent_impl(const taken_sub_part_t& taken, uint8_t* data, uint64_t& metadata) const
+		{
+			metadata = 0;
+
+			if (taken.part.size == 0)
+				return true;
+
+			size_t metadata_size = taken.state.metadata_size;
+
+			if (taken.state.metadata_known)
+				metadata = taken.state.metadata;
+			else if (!read_part_metadata_at(taken.part, metadata, metadata_size))
+				return false;
+
+			return input->read_at(taken.part.offset + metadata_size + taken.state.offset, data, taken.size);
 		}
 
 		// *******************************************************************************************
@@ -278,10 +519,10 @@ namespace refresh
 		{
 			auto& p = v_streams[stream_id];
 
-			if (p.cur_id >= p.parts.size())
+			if (p.cur_id >= no_parts_impl(stream_id))
 				return false;
 
-			size = p.parts[p.cur_id].size;
+			size = part_at(stream_id, p.cur_id).size;
 
 			return true;
 		}
@@ -292,12 +533,10 @@ namespace refresh
 			if (stream_id < 0 || stream_id >= static_cast<int>(v_streams.size()))
 				return false;
 
-			auto& p = v_streams[stream_id];
-
-			if (part_id >= static_cast<int>(p.parts.size()))
+			if (part_id < 0 || part_id >= static_cast<int>(no_parts_impl(stream_id)))
 				return false;
 
-			size = p.parts[part_id].size;
+			size = part_at(stream_id, part_id).size;
 
 			return true;
 		}
@@ -310,8 +549,8 @@ namespace refresh
 			for (size_t i = 0; i < no_streams; ++i)
 				if (!get_part_impl(stream_ids[i], datas[i], metadatas.at(i)))
 				{
-					for (int j = 0; j < (int) i; ++j)
-						unget_part(j);
+					for (size_t j = 0; j < i; ++j)
+						unget_part(stream_ids[j]);
 
 					return false;
 				}
@@ -324,62 +563,70 @@ namespace refresh
 		{
 			auto& p = v_streams[stream_id];
 
-			if (p.cur_id >= p.parts.size())
+			if (p.cur_id >= no_parts_impl(stream_id))
 				return false;
 
+			auto& sp = m_sub_parts[stream_id];
+			const auto& part = part_at(stream_id, p.cur_id);
+
 			part_id = static_cast<int>(p.cur_id);
-			sub_part_id = static_cast<int>(p.sub_part_id++);
+			sub_part_id = static_cast<int>(sp.id++);
 
-			if (sub_part_id == 0)
+			if (part.size == 0)
 			{
-				input->seek(p.parts[p.cur_id].offset);
-				p.sub_part_offset = 0;
-
-				if (p.parts[p.cur_id].size != 0)
-				{
-					if (params.parts_metadata_empty)
-						p.sub_part_metadata_size = 0;
-					else if (params.parts_metadata_fixed_size)
-					{
-						p.sub_part_metadata_size = read_fixed(p.sub_part_metadata);
-						if (p.sub_part_metadata_size == 0)
-							return false;
-					}
-					else
-					{
-						p.sub_part_metadata_size = read(p.sub_part_metadata);
-						if (p.sub_part_metadata_size == 0)
-							return false;
-					}
-				}
-				else
-				{
-					metadata = 0;
-					sub_part_size = 0;
-					p.cur_id++;
-					last_sub_part = true;
-					return true;
-				}
+				metadata = 0;
+				sub_part_size = 0;
+				p.cur_id++;
+				sp = sub_part_state_t{};		// next call starts a new part
+				last_sub_part = true;
+				return true;
 			}
-			else
+
+			bool at_data = false;		// is the input at the beginning of the sub-part
+
+			if (!sp.metadata_known)
 			{
-				if (!input->seek(p.parts[p.cur_id].offset + p.sub_part_metadata_size + p.sub_part_offset))
+				bool ok = input->seek(part.offset);
+
+				if (params.parts_metadata_empty)
+					sp.metadata_size = 0;
+				else if (ok)
+				{
+					sp.metadata_size = params.parts_metadata_fixed_size ? read_fixed(sp.metadata) : read(sp.metadata);
+					ok = sp.metadata_size != 0;
+				}
+
+				if (!ok)
+				{
+					--sp.id;			// position is not changed
 					return false;
+				}
+
+				sp.metadata_known = true;
+				at_data = sp.offset == 0;
 			}
 
-			sub_part_size = std::min<size_t>(max_sub_part_size, p.parts[p.cur_id].size - p.sub_part_offset);
+			if (!at_data && !input->seek(part.offset + sp.metadata_size + sp.offset))
+			{
+				--sp.id;
+				return false;
+			}
 
-			input->read(data, sub_part_size);
-			p.sub_part_offset += sub_part_size;
+			sub_part_size = std::min<size_t>(max_sub_part_size, part.size - sp.offset);
 
-			metadata = p.sub_part_metadata;
+			if (input->read(data, sub_part_size) != sub_part_size)
+			{
+				--sp.id;			// position is not changed
+				return false;
+			}
+			sp.offset += sub_part_size;
 
-			if (p.parts[p.cur_id].size == p.sub_part_offset)
+			metadata = sp.metadata;
+
+			if (part.size == sp.offset)
 			{
 				p.cur_id++;
-				p.sub_part_offset = 0;
-				p.sub_part_id = 0;
-				p.sub_part_metadata_size = 0;
+				sp = sub_part_state_t{};
 				last_sub_part = true;
 			}
 			else
@@ -389,45 +636,54 @@ namespace refresh
 		}
 
 		// *******************************************************************************************
-		bool get_excerpt_impl(const int stream_id, const size_t max_excerpt_size, const size_t offset, uint8_t* v_data, size_t& excerpt_size)
+		// Returns the error code
+		uint64_t get_excerpt_impl(const int stream_id, const size_t max_excerpt_size, const size_t offset, uint8_t* v_data, size_t& excerpt_size)
 		{
 			size_t acc_part_size = 0;
 
 			excerpt_size = 0;
 
-			if (stream_id < 0 || static_cast<size_t>(stream_id) >= v_streams.size())
-				return false;
-
-			for (const auto& part : v_streams[stream_id].parts)
+			for (size_t j = 0; j < no_parts_impl(stream_id); ++j)
 			{
+				const auto& part = part_at(stream_id, j);
+
 				if (offset < acc_part_size + part.size)
 				{
 					size_t metadata_len;
 
-					if (!params.parts_metadata_fixed_size)
+					if (params.parts_metadata_empty)
+						metadata_len = 0;
+					else if (params.parts_metadata_fixed_size)
+						metadata_len = 8;
+					else
 					{
-						input->seek(part.offset);
 						uint8_t c;
-						input->get(c);
+						if (!input->seek(part.offset) || !input->get(c))
+							return ec_file_read;
 						metadata_len = c + 1;
 					}
-					else
-						metadata_len = 8;
 
 					size_t local_offset = offset - acc_part_size;
 					excerpt_size = std::min<size_t>(max_excerpt_size, part.size - local_offset);
 
 					if (!input->seek(part.offset + metadata_len + local_offset))
-						return false;
-					input->read(v_data, excerpt_size);
+					{
+						excerpt_size = 0;
+						return ec_file_read;
+					}
+					if (input->read(v_data, excerpt_size) != excerpt_size)
+					{
+						excerpt_size = 0;
+						return ec_file_read;
+					}
 
-					return excerpt_size == max_excerpt_size;
+					return excerpt_size == max_excerpt_size ? ec_ok : ec_excerpt_truncated;
 				}
 
 				acc_part_size += part.size;
 			}
 
-			return false;
+			return ec_unknown_stream_part;		// offset behind the end of the stream
 		}
 
 		// *******************************************************************************************
@@ -439,42 +695,65 @@ namespace refresh
 			auto& s = v_streams[stream_id];
 
 			s.cur_id = 0;
-			s.sub_part_id = 0;
-			s.sub_part_offset = 0;
-			s.sub_part_metadata_size = 0;
-			s.sub_part_metadata = 0;
+			reset_sub_part(stream_id);
 
 			return true;
 		}
 
 		// *******************************************************************************************
+		// Must be called at the beginning of each open_*()
+		void prepare_open()
+		{
+			forget_err_codes();
+			reset_archive();
+		}
+
+		// *******************************************************************************************
+		// After a failure nothing is left of the archive
 		bool prepare()
+		{
+			if (prepare_impl())
+				return true;
+
+			reset_archive();
+			return false;
+		}
+
+		// *******************************************************************************************
+		bool prepare_impl()
 		{
 			if (!input->opened())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
 			if (!deserialize())
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
-			err_code = ec_ok;
+			// Unknown archive version or inconsistent params
+			if (!params.verify())
+			{
+				set_err_code(ec_archive_params);
+				return false;
+			}
+
+			clear_err_code();
 			return true;
 		}
 
@@ -486,6 +765,8 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_memory(const std::vector<uint8_t>& data)
 		{
+			prepare_open();
+
 			input = std::make_unique<refresh::io::input_memory>(data);
 
 			return prepare();
@@ -494,7 +775,9 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_memory(std::vector<uint8_t>&& data)
 		{
-			input = std::make_unique<refresh::io::input_memory>(data);
+			prepare_open();
+
+			input = std::make_unique<refresh::io::input_memory>(std::move(data));
 
 			return prepare();
 		}
@@ -502,6 +785,8 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_stdin()
 		{
+			prepare_open();
+
 			input = std::make_unique<refresh::io::input_stdin>();
 
 			return prepare();
@@ -510,6 +795,8 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_file_unbuffered(const std::string& file_name, const bool reopen_mode)
 		{
+			prepare_open();
+
 			if (reopen_mode)
 				input = std::make_unique<refresh::io::input_file_unbuffered_reopen>(file_name);
 			else
@@ -521,6 +808,8 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_file_all_buffered(const std::string& file_name)
 		{
+			prepare_open();
+
 			input = std::make_unique<refresh::io::input_file_all_buffered>(file_name);
 
 			return prepare();
@@ -529,11 +818,13 @@ namespace refresh
 		// *******************************************************************************************
 		bool open_file_buffered(const std::string& file_name, const bool reopen_mode, const size_t buffer_size = 32 << 20)
 		{
+			prepare_open();
+
 			std::filesystem::path fp(file_name);
 
 			if (!std::filesystem::exists(fp))
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 			
@@ -549,13 +840,258 @@ namespace refresh
 		}
 
 		// *******************************************************************************************
-		bool open_file_memory_mapped(const std::string& file_name, const bool reopen_mode, const size_t buffer_size = 32 << 20)
+		// Whole file mapped at once; with prefetch the OS is asked to read it ahead. Concurrent part reads are lock-free.
+		bool open_file_memory_mapped_whole(const std::string& file_name, const bool prefetch = false)
 		{
+			prepare_open();
+
 			std::filesystem::path fp(file_name);
 
 			if (!std::filesystem::exists(fp))
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
+				return false;
+			}
+
+			input = std::make_unique<refresh::io::input_file_memory_mapped_whole>(file_name, prefetch);
+
+			return prepare();
+		}
+
+		// *******************************************************************************************
+		// Streams whose names are accepted by the filter are not indexed when the archive is opened (saves time
+		// and memory for archives with many streams when only a few are needed); the index is completed
+		// on the first lookup of a name that is not indexed yet, or by build_stream_index().
+		// Must be called before open_*(). Numbered streams (register_stream(size_t)) are always indexed.
+		void set_lazy_filter(std::function<bool(const std::string&)> filter)
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			lazy_filter = std::move(filter);
+		}
+
+		// *******************************************************************************************
+		void build_stream_index()
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			build_lazy_index_impl();
+		}
+
+		// *******************************************************************************************
+		// Stream lookup that may run concurrently with other lookups and concurrent part reads
+		// (locks only while the lazy index is not complete).
+		int get_stream_id_concurrent(const std::string& stream_name)
+		{
+			if (lazy_pending.load(std::memory_order_acquire))
+			{
+				std::lock_guard<std::mutex> lck(mtx);
+
+				return get_stream_id_impl(stream_name);
+			}
+
+			return get_stream_id_impl(stream_name);
+		}
+
+		// *******************************************************************************************
+		// True if the *_concurrent() methods read without locking: now for every opened input
+		bool concurrent_reads_lock_free() const
+		{
+			return input != nullptr;
+		}
+
+		// *******************************************************************************************
+		// Random-access part read that may be called from many threads at once, the reads are done at the same time
+		// (without locking). Does not change the sequential read state.
+		bool get_part_concurrent(const int stream_id, const int part_id, std::vector<uint8_t>& v_data, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			if (part_id < 0 || part_id >= static_cast<int>(no_parts_impl(stream_id)))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			v_data.resize(part_at(stream_id, part_id).size);
+
+			if (!get_part_concurrent_impl(part_at(stream_id, part_id), v_data.data(), metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		// As above, data_size is set to the part size; data must have room for it (see get_part_size()).
+		bool get_part_concurrent(const int stream_id, const int part_id, uint8_t* data, size_t& data_size, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			if (part_id < 0 || part_id >= static_cast<int>(no_parts_impl(stream_id)))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			data_size = part_at(stream_id, part_id).size;
+
+			if (!get_part_concurrent_impl(part_at(stream_id, part_id), data, metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		// Next part of the stream, as get_part(stream_id, ...) and with the same sequential read state (so both may be
+		// mixed), but the mutex is held only to take the part: threads read at the same time. Threads reading the same
+		// stream get different parts. The state is moved before the reading, so after a failed read the next call returns
+		// the next part (get_part() tries the same one again).
+		bool get_part_concurrent(const int stream_id, std::vector<uint8_t>& v_data, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			part_t part;
+
+			if (!take_part(stream_id, part))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			v_data.resize(part.size);
+
+			if (!get_part_concurrent_impl(part, v_data.data(), metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		// As above, data_size is set to the part size; data must have room for it (see get_part_size()).
+		bool get_part_concurrent(const int stream_id, uint8_t* data, size_t& data_size, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			part_t part;
+
+			if (!take_part(stream_id, part))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			data_size = part.size;
+
+			if (!get_part_concurrent_impl(part, data, metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		// Next sub-part of the stream, as get_sub_part() and with the same sequential read state (so both may be mixed),
+		// but the mutex is held only to take the sub-part: threads read at the same time. Threads reading the same stream
+		// get different sub-parts (part_id and sub_part_id tell which). The state is moved before the reading, so after a
+		// failed read the next call returns the next sub-part (get_sub_part() tries the same one again).
+		// v_data gets the size of the sub-part, so it may be much smaller than max_sub_part_size.
+		bool get_sub_part_concurrent(const int stream_id, const size_t max_sub_part_size, int& part_id, int& sub_part_id, bool& last_sub_part, std::vector<uint8_t>& v_data, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			taken_sub_part_t taken;
+
+			if (!take_sub_part(stream_id, max_sub_part_size, part_id, sub_part_id, last_sub_part, taken))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			v_data.resize(taken.size);
+
+			if (!get_sub_part_concurrent_impl(taken, v_data.data(), metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		bool get_sub_part_concurrent(const int stream_id, const size_t max_sub_part_size, int& part_id, int& sub_part_id, std::vector<uint8_t>& v_data, uint64_t& metadata)
+		{
+			bool to_ignore;
+
+			return get_sub_part_concurrent(stream_id, max_sub_part_size, part_id, sub_part_id, to_ignore, v_data, metadata);
+		}
+
+		// *******************************************************************************************
+		// As above, data must have room for max_sub_part_size bytes
+		bool get_sub_part_concurrent(const int stream_id, const size_t max_sub_part_size, int& part_id, int& sub_part_id, bool& last_sub_part, uint8_t* data, size_t& sub_part_size, uint64_t& metadata)
+		{
+			if (!check_stream(stream_id))
+				return false;
+
+			taken_sub_part_t taken;
+
+			if (!take_sub_part(stream_id, max_sub_part_size, part_id, sub_part_id, last_sub_part, taken))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			sub_part_size = taken.size;
+
+			if (!get_sub_part_concurrent_impl(taken, data, metadata))
+			{
+				set_err_code(ec_file_read);
+				return false;
+			}
+
+			clear_err_code();
+			return true;
+		}
+
+		// *******************************************************************************************
+		bool get_sub_part_concurrent(const int stream_id, const size_t max_sub_part_size, int& part_id, int& sub_part_id, uint8_t* data, size_t& sub_part_size, uint64_t& metadata)
+		{
+			bool to_ignore;
+
+			return get_sub_part_concurrent(stream_id, max_sub_part_size, part_id, sub_part_id, to_ignore, data, sub_part_size, metadata);
+		}
+
+		// *******************************************************************************************
+		bool open_file_memory_mapped(const std::string& file_name, const bool reopen_mode, const size_t buffer_size = 32 << 20)
+		{
+			prepare_open();
+
+			std::filesystem::path fp(file_name);
+
+			if (!std::filesystem::exists(fp))
+			{
+				set_err_code(ec_file_open);
 				return false;
 			}
 			
@@ -599,7 +1135,7 @@ namespace refresh
 			ret.reserve(stream_ids.size());
 
 			for (const int sid : stream_ids)
-				ret.emplace_back(get_stream_total_size(sid));
+				ret.emplace_back(get_stream_total_size_impl(sid));
 
 			return ret;
 		}
@@ -632,14 +1168,17 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			if (get_part_size_impl(stream_id, size))
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_unknown_stream;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 		}
@@ -648,16 +1187,19 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
-			err_code = ec_ok;
+			if (!check_stream(stream_id))
+				return false;
+
+			clear_err_code();
 
 			if(get_part_size_impl(stream_id, part_id, size))
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 		}
@@ -666,6 +1208,9 @@ namespace refresh
 		bool get_part_sizes(const std::vector<int>& stream_ids, std::vector<size_t>& sizes)
 		{
 			std::lock_guard<std::mutex> lck(mtx);
+
+			if (!check_streams(stream_ids))
+				return false;
 
 			auto n_items = stream_ids.size();
 
@@ -676,11 +1221,11 @@ namespace refresh
 			for (size_t i = 0; i < n_items; ++i)
 				if (!get_part_size_impl(stream_ids[i], sizes[i]))
 				{
-					err_code = ec_unknown_stream_part;
+					set_err_code(ec_unknown_stream_part);
 					return false;
 				}
 
-			err_code = ec_ok;
+			clear_err_code();
 			return ret;
 		}
 
@@ -689,10 +1234,13 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			size_t size;
 			if (!get_part_size_impl(stream_id, size))
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 
@@ -700,26 +1248,26 @@ namespace refresh
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
-				return true;
+				set_err_code(ec_file_open);
+				return false;
 			}
 
 			bool ret = get_part_impl(stream_id, v_data.data(), metadata);
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -729,10 +1277,13 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_streams(stream_ids))
+				return false;
+
 			size_t no_streams = stream_ids.size();
 			if (no_streams != v_datas.size() || no_streams != metadatas.size())
 			{
-				err_code = ec_wrong_part_desc;
+				set_err_code(ec_wrong_part_desc);
 				return false;
 			}
 
@@ -756,13 +1307,13 @@ namespace refresh
 					for (size_t j = 0; j < i; ++j)
 						v_datas.at(j).get().clear();
 
-					err_code = ec_unknown_stream_part;
+					set_err_code(ec_unknown_stream_part);
 					return false;
 				}
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -770,18 +1321,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -791,15 +1342,18 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			if (!get_part_size_impl(stream_id, data_size))
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -807,18 +1361,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -828,23 +1382,28 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_streams(stream_ids))
+				return false;
+
 			size_t no_streams = stream_ids.size();
 			if (no_streams != datas.size() || no_streams != metadatas.size())
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 
+			data_sizes.resize(no_streams);
+
 			for (size_t i = 0; i < no_streams; ++i)
-				if (get_part_size_impl(stream_ids[i], data_sizes[i]))
+				if (!get_part_size_impl(stream_ids[i], data_sizes[i]))
 				{
-					err_code = ec_unknown_stream_part;
+					set_err_code(ec_unknown_stream_part);
 					return false;
 				}
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -852,18 +1411,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -873,10 +1432,13 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			size_t size;
 			if (!get_part_size_impl(stream_id, part_id, size))
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 
@@ -884,7 +1446,7 @@ namespace refresh
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -892,18 +1454,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -913,15 +1475,18 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			if (!get_part_size_impl(stream_id, part_id, data_size))
 			{
-				err_code = ec_unknown_stream_part;
+				set_err_code(ec_unknown_stream_part);
 				return false;
 			}
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -929,18 +1494,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -950,12 +1515,22 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
-			v_data.resize(max_sub_part_size);
-			size_t sub_part_size;
+			if (!check_stream(stream_id))
+				return false;
+
+			if (no_more_parts(stream_id))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
+			// max_sub_part_size may be much larger than the sub-part
+			size_t sub_part_size = next_sub_part_size(stream_id, max_sub_part_size);
+			v_data.resize(sub_part_size);
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -963,18 +1538,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
 				v_data.resize(sub_part_size);
-				err_code = ec_ok;
+				clear_err_code();
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 			}
 
 			return ret;
@@ -993,9 +1568,18 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
+			if (no_more_parts(stream_id))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return false;
+			}
+
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
@@ -1003,18 +1587,18 @@ namespace refresh
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			if (ret)
 			{
-				err_code = ec_ok;
+				clear_err_code();
 				return true;
 			}
 			else
 			{
-				err_code = ec_file_read;
+				set_err_code(ec_file_read);
 				return false;
 			}
 		}
@@ -1032,35 +1616,30 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			v_data.resize(max_excerpt_size);
 			size_t excerpt_size;
 
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
-			bool ret = get_excerpt_impl(stream_id, max_excerpt_size, offset, v_data.data(), excerpt_size);
+			const uint64_t code = get_excerpt_impl(stream_id, max_excerpt_size, offset, v_data.data(), excerpt_size);
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
 			v_data.resize(excerpt_size);
 
-			if (ret)
-			{
-				err_code = ec_ok;
-				return true;
-			}
-			else
-			{
-				err_code = ec_file_read;
-				return false;
-			}
+			set_err_code(code);
+			return code == ec_ok;
 		}
 
 		// *******************************************************************************************
@@ -1068,30 +1647,25 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return false;
+
 			if (!input->start_transaction())
 			{
-				err_code = ec_file_open;
+				set_err_code(ec_file_open);
 				return false;
 			}
 
-			bool ret = get_excerpt_impl(stream_id, max_excerpt_size, offset, v_data, excerpt_size);
+			const uint64_t code = get_excerpt_impl(stream_id, max_excerpt_size, offset, v_data, excerpt_size);
 
 			if (!input->stop_transaction())
 			{
-				err_code = ec_file_close;
+				set_err_code(ec_file_close);
 				return false;
 			}
 
-			if (ret)
-			{
-				err_code = ec_ok;
-				return true;
-			}
-			else
-			{
-				err_code = ec_file_read;
-				return false;
-			}
+			set_err_code(code);
+			return code == ec_ok;
 		}
 
 		// *******************************************************************************************
@@ -1135,7 +1709,41 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
+			if (!check_stream(stream_id))
+				return 0;
+
+			clear_err_code();
 			return v_streams[stream_id].metadata;
+		}
+
+		// *******************************************************************************************
+		std::string get_stream_name(const int stream_id)
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			if (stream_id < 0 || (size_t)stream_id >= v_streams.size())
+				return "";
+
+			return v_streams[stream_id].stream_name;
+		}
+
+		// *******************************************************************************************
+		// Offset of a part in the file (e.g., to copy parts to another archive in their file order)
+		size_t get_part_offset(const int stream_id, const size_t part_id)
+		{
+			std::lock_guard<std::mutex> lck(mtx);
+
+			if (!check_stream(stream_id))
+				return 0;
+
+			if (part_id >= no_parts_impl(stream_id))
+			{
+				set_err_code(ec_unknown_stream_part);
+				return 0;
+			}
+
+			clear_err_code();
+			return part_at(stream_id, part_id).offset;
 		}
 
 		// *******************************************************************************************
@@ -1146,7 +1754,7 @@ namespace refresh
 			if (stream_id < 0 || (size_t)stream_id >= v_streams.size())
 				return 0;
 
-			return v_streams[stream_id].parts.size();
+			return no_parts_impl(stream_id);
 		}
 
 		// *******************************************************************************************
@@ -1154,7 +1762,24 @@ namespace refresh
 		{
 			std::lock_guard<std::mutex> lck(mtx);
 
-			_v_streams = v_streams;
+			_v_streams.clear();
+			_v_streams.reserve(v_streams.size());
+
+			for (size_t i = 0; i < v_streams.size(); ++i)
+			{
+				const auto& s = v_streams[i];
+				_v_streams.emplace_back(s.stream_name, s.cur_id, s.metadata, s.total_size, s.data_size);
+				_v_streams.back().parts.assign(v_parts.begin() + v_parts_begin[i], v_parts.begin() + v_parts_begin[i + 1]);
+
+				auto p = m_sub_parts.find((int)i);
+				if (p != m_sub_parts.end())
+				{
+					_v_streams.back().sub_part_id = p->second.id;
+					_v_streams.back().sub_part_offset = p->second.offset;
+					_v_streams.back().sub_part_metadata_size = p->second.metadata_size;
+					_v_streams.back().sub_part_metadata = p->second.metadata;
+				}
+			}
 		}
 
 		// *******************************************************************************************

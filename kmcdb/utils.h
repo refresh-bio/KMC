@@ -3,9 +3,9 @@
 
 #include "kmer.h"
 #include <array>
-#include "libs/refresh/archive/lib/archive_input.h"
-#include "libs/refresh/archive/lib/archive_output.h"
-#include "libs/refresh/serialization/lib/serialization.h"
+#include <refresh/archive/lib/archive_input.h>
+#include <refresh/archive/lib/archive_output.h>
+#include <refresh/serialization/lib/serialization.h>
 #include <sstream>
 namespace kmcdb
 {
@@ -43,7 +43,6 @@ namespace kmcdb
 	//software version
 	//if the major version of kmcdb API is the same as the version of
 	//kmcdb file it is compatible
-	//mkokot_TODO: before public release we should change this to 4.0.0
 	constexpr Version KMCDB_VERSION{ 0, 1, 0 };
 
 	namespace detail
@@ -63,34 +62,26 @@ namespace kmcdb
 		inline void load(Version& version, const std::vector<uint8_t>& serialized, size_t& read_pos)
 		{
 			using namespace refresh::serialization;
-			auto res = version.from_string(load_string(serialized, read_pos));
-			assert(res); (void)res; //should throw exception if cannot load?
+			const auto str = load_string(serialized, read_pos);
+			if (!version.from_string(str))
+				throw std::runtime_error("Cannot parse kmcdb version: " + str);
 		}
 	}
 
-	//helpers to dispatch k-mer size
-	template<unsigned SIZE>
-	struct KmerSizeDispatcher
+	namespace detail
 	{
-		static void Dispatch(uint64_t kmer_len, const auto& callback)
+		//callback(std::integral_constant<unsigned, s>) for the number of words s <= SIZE of a k-mer of kmer_len symbols
+		template<unsigned SIZE>
+		void DispatchKmerSizeUpTo(uint64_t kmer_len, const auto& callback)
 		{
-			auto min_k = 32 * (SIZE - 1);
-			auto max_k = min_k + 32;
-			if (kmer_len > min_k && kmer_len <= max_k)
+			if constexpr (SIZE == 0)
+				throw std::runtime_error("k-mer size dispatcher failed!");
+			else if (kmer_len > 32 * (SIZE - 1) && kmer_len <= 32 * SIZE)
 				callback(std::integral_constant<unsigned, SIZE>{});
 			else
-				KmerSizeDispatcher<SIZE - 1>::Dispatch(kmer_len, callback);
+				DispatchKmerSizeUpTo<SIZE - 1>(kmer_len, callback);
 		}
-	};
-
-	template<>
-	struct KmerSizeDispatcher<0>
-	{
-		static void Dispatch(uint64_t /*kmer_len*/, const auto& /*callback*/)
-		{
-			throw std::runtime_error("k-mer size dispatcher failed!");
-		}
-	};
+	}
 
 	template<unsigned MAX_KMER_LEN>
 	void DispatchKmerSize(uint64_t kmer_length, const auto& callback)
@@ -98,8 +89,8 @@ namespace kmcdb
 		if (kmer_length > MAX_KMER_LEN)
 			throw std::runtime_error("k too large, use larger MAX_KMER_LEN");
 
-		constexpr auto max_no_of_uint64_t_for_kmer = (MAX_KMER_LEN + 31) / 32;
-		KmerSizeDispatcher<max_no_of_uint64_t_for_kmer>::Dispatch(kmer_length, callback);
+		constexpr unsigned max_no_of_uint64_t_for_kmer = (MAX_KMER_LEN + 31) / 32;
+		detail::DispatchKmerSizeUpTo<max_no_of_uint64_t_for_kmer>(kmer_length, callback);
 	}
 
 	//mkokot_TODO: move to details namespace
@@ -262,6 +253,13 @@ namespace kmcdb
 			const uint8_t* get()
 			{
 				return data_;
+			}
+			//frees the memory (capacity 0); the buffer must not be written after this
+			void release()
+			{
+				delete[] data_;
+				data_ = cur_pos_ = nullptr;
+				capacity_ = 0;
 			}
 			~serialization_buffer()
 			{

@@ -2,6 +2,10 @@
 #define _ARCHIVE_HELPER_H
 
 #include <cstdio>
+#include <cstdint>
+#include <cstddef>
+#include <cstdlib>
+#include <string>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -13,6 +17,34 @@ namespace refresh
 	namespace io
 	{
 		// *******************************************************************************************
+		// Windows sometimes fails to open a file with the error "invalid parameter" (87) although all parameters are
+		// correct, and the next attempt succeeds. It was seen a few times per million of opens, when many threads opened
+		// a file written a moment before, also in a program that used only the Windows API.
+		// open() opens the file, retry(result) tells if it failed in this way.
+		template<typename OPEN, typename RETRY>
+		auto open_with_retries(const OPEN& open, const RETRY& retry)
+		{
+			const int max_no_retries = 10;
+
+			auto result = open();
+			for (int i = 0; i < max_no_retries && retry(result); ++i)
+				result = open();
+
+			return result;
+		}
+
+		// *******************************************************************************************
+		inline FILE* fopen(const std::string& file_name, const char* mode)
+		{
+#ifdef _WIN32
+			return open_with_retries([&] { return std::fopen(file_name.c_str(), mode); },
+				[](FILE* f) { return f == nullptr && _doserrno == 87; });		// ERROR_INVALID_PARAMETER
+#else
+			return std::fopen(file_name.c_str(), mode);
+#endif
+		}
+
+		// *******************************************************************************************
 		// Write in 2GB parts - due to MSVC bug when writing 4GB+ data at one call
 		inline size_t fwrite(const void* buffer, size_t size, size_t count, FILE* stream)
 		{
@@ -20,6 +52,9 @@ namespace refresh
 
 			size_t tot_written = 0;
 			size_t to_write = size * count;
+			if (to_write == 0)			// buffer may be null
+				return 0;
+
 			const char* ptr = static_cast<const char*>(buffer);
 
 			while (true)
@@ -45,6 +80,9 @@ namespace refresh
 
 			size_t tot_readed = 0;
 			size_t to_read = size * count;
+			if (to_read == 0)			// buffer may be null
+				return 0;
+
 			char* ptr = static_cast<char*>(buffer);
 
 			while (true)

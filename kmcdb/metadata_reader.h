@@ -22,8 +22,42 @@ namespace kmcdb
 		friend archive_input_t* detail::get_archive_from_metadata_reader(MetadataReader& metadata_reader);
 		friend detail::Metadata& detail::get_metadata_from_metadata_reader(MetadataReader& metadata_reader);
 		archive_input_t archive;
-		detail::Metadata metadata;
 		int stream_id;
+		detail::Metadata metadata;
+
+		static int open_metadata_stream(archive_input_t& archive, const std::string& path, bool reopen_mode)
+		{
+			//mkokot_TODO: different exception type?
+			//if (!archive.open_file_unbuffered(path, reopen_mode))
+			if (!archive.open_file_memory_mapped(path, reopen_mode))
+				throw std::runtime_error("Cannot open file " + path);
+
+			const int stream_id = archive.get_stream_id(stream_names::METADATA);
+
+			if (stream_id == -1)
+				throw std::runtime_error("Cannot find " + stream_names::METADATA + " stream in file " + path);
+			return stream_id;
+		}
+
+		static detail::Metadata read_metadata(archive_input_t& archive, int stream_id, const std::string& path)
+		{
+			std::vector<uint8_t> vec;
+			uint64_t tmp;
+			if (!archive.get_part(stream_id, vec, tmp))
+				throw std::runtime_error("Stream " + stream_names::METADATA + " is empty in file" + path);
+
+			//before parsing the other fields: their layout depends on the version
+			const Version file_version = detail::Metadata::load_version(vec);
+			if (!detail::IsCompatible(file_version))
+				throw std::runtime_error("Incompatible kmcdb API (" + KMCDB_VERSION.to_string() +
+					") and kmcdb file (" + file_version.to_string() + ") versions.");
+
+			auto metadata = detail::Metadata::load(vec);
+
+			if (archive.get_part(stream_id, vec, tmp))
+				throw std::runtime_error("Unexpected data in stream" + stream_names::METADATA + " in file" + path);
+			return metadata;
+		}
 
 		std::string get_captured_impl(const std::string& stream_name)
 		{
@@ -50,36 +84,20 @@ namespace kmcdb
 			return result;
 		}
 	public:
-		MetadataReader(const std::string& path, const bool reopen_mode)
+		MetadataReader(const std::string& path, const bool reopen_mode) :
+			stream_id(open_metadata_stream(archive, path, reopen_mode)),
+			metadata(read_metadata(archive, stream_id, path))
 		{
-			//mkokot_TODO: different exception type?
-			//if (!archive.open_file_unbuffered(path, reopen_mode))
-			if (!archive.open_file_memory_mapped(path, reopen_mode))
-				throw std::runtime_error("Cannot open file " + path);
-
-			stream_id = archive.get_stream_id(stream_names::METADATA);
-
-			if (stream_id == -1)
-				throw std::runtime_error("Cannot find " + stream_names::METADATA + " stream in file " + path);
-
-			std::vector<uint8_t> vec;
-			uint64_t tmp;
-			if (!archive.get_part(stream_id, vec, tmp))
-				throw std::runtime_error("Stream" + stream_names::METADATA + " is empty in file" + path);
-
-			metadata.load(vec);
-
-			if (archive.get_part(stream_id, vec, tmp))
-				throw std::runtime_error("Unexpected data in stream" + stream_names::METADATA + " in file" + path);
-
-			if (!detail::IsCompatible(metadata.config.kmcdb_version))
-				throw std::runtime_error("Incompatible kmcdb API (" + KMCDB_VERSION.to_string() +
-					") and kmcdb file (" + metadata.config.kmcdb_version.to_string() + ") versions.");
 		}
 
 		const Config& GetConfig() const
 		{
 			return metadata.config;
+		}
+
+		void print(std::ostream& oss) const
+		{
+			metadata.print(oss);
 		}
 	};
 }

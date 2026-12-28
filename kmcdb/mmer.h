@@ -161,12 +161,6 @@ namespace kmcdb
 			current_val = x.current_val;
 		}
 
-		void set_from_binary(uint32_t value)
-		{
-			str = value;
-			current_val = norm[str];
-		}
-
 		inline void insert(const char* seq)
 		{
 			switch (len)
@@ -204,7 +198,7 @@ namespace kmcdb
 	};
 
 	template<typename HASH_T>
-	class MmerMinHash
+	class MmerHashMinimizer
 	{
 		uint32_t len;
 		uint64_t str;
@@ -252,11 +246,22 @@ namespace kmcdb
 
 		}
 	public:
-		explicit MmerMinHash(uint32_t len) :
+		explicit MmerHashMinimizer(uint32_t len) :
 			len(len),
 			mask((1ull << len * 2) - 1),
 			rc_shift(get_rev_compl_shift(len))
 		{
+			//mkokot_TODO: in this implementation i use uint64_t for str and rev and mask
+			//but actually we have changed the murmur to 32bit variant
+			//this is why I need to cast before hashing (to prevent warnings of narrowing conversion uint64_t -> uint32_t)
+			//Main question is will we ever need signatures longer than 16?
+			//if so there is a lot that we need to adjust
+			//at this moment lets just assume 16 is max and we can use uint32_t
+			//and in general I should probably change the internals of this class to use uint32_t
+			//but there are some bit-tricks so it must be done with caution at some point (maybe add some unit tests?)
+			assert(len <= 16);
+
+			assert(len > 0);
 			clear();
 		}
 
@@ -268,47 +273,32 @@ namespace kmcdb
 			rev >>= 2;
 			rev += (3 - (uint64_t)symb) << (len * 2 - 2);
 
-			//current_hash = MurMur64Hash{}(MIN(str, rev)) & mask; //mkokot_TODO: should I "& mask" ?
-			//current_hash = MurMur64Hash{}(MIN(str, rev)); //mkokot_TODO: should I "& mask" ?
-			current_hash = HASH_T{}((std::min)(str, rev));
+			current_hash = HASH_T{}((std::min)( static_cast<uint32_t>(str), static_cast<uint32_t>(rev)));
 		}
 		inline uint64_t get() const {
 			return current_hash;
 		}
-		inline bool operator==(const MmerMinHash& x) const {
-			return current_hash < x.current_hash;
+		inline bool operator==(const MmerHashMinimizer& x) const {
+			return current_hash == x.current_hash;
 		}
-		inline bool operator<(const MmerMinHash& x) const {
+		inline bool operator<(const MmerHashMinimizer& x) const {
 			return current_hash < x.current_hash;
 		}
 		inline void clear() {
 			str = rev = 0;
 			current_hash = 0;
 		}
-		inline bool operator<=(const MmerMinHash& x) const {
+		inline bool operator<=(const MmerHashMinimizer& x) const {
 			return current_hash <= x.current_hash;
 		}
-		inline void set(const MmerMinHash& x) {
+		inline void set(const MmerHashMinimizer& x) {
 			str = x.str;
 			rev = x.rev;
 			current_hash = x.current_hash;
 		}
 
-		void set_from_binary(uint64_t value)
-		{
-			str = value;
-			rev = get_rev_compl(str, rc_shift);
-			current_hash = HASH_T{}((std::min)(str, rev));
-		}
-
-		void set_from_binary(uint64_t new_str, uint64_t new_rev)
-		{
-			str = new_str;
-			rev = new_rev;
-			current_hash = HASH_T{}((std::min)(str, rev));
-		}
-
-		inline void insert(const char* seq) {
+		template<typename Iterator>
+		inline void insert_many(Iterator seq) {
 			//mkokot_TODO: rewrite more efficiently...
 			for (uint32_t i = 0; i < len; ++i)
 				insert(seq[i]);

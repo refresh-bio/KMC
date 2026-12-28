@@ -4,24 +4,89 @@
 #include "stream_names.h"
 #include "bin_metadata.h"
 
+#include <cstring>
+#include <memory>
 #include <vector>
 #include <string>
 #include <numeric>
+#include <refresh/common/lib/prefetch.h>
 
 namespace kmcdb
 {
 	namespace detail
 	{
+		//records [first_rec, end_rec) of data, given as record numbers (e.g. LUT entries) and not as pointers: getting the
+		//numbers back from pointers needs a division by the record size, known only at run time, and that division
+		//(between the LUT read and the first record read of each lookup) takes noticeable time
 		template<unsigned SIZE, typename VALUE_T>
-		bool check_kmer_binary_search(const CKmer<SIZE>& suffix, const uint8_t* begin, const uint8_t* end, VALUE_T* values, uint64_t num_values, const std::array<uint64_t, values_size<VALUE_T>()>& num_bytes_single_value, int32_t suffix_len, uint64_t single_suf_elem_bytes) noexcept
+		bool check_kmer_binary_search(const CKmer<SIZE>& suffix, const uint8_t* data, uint64_t first_rec, uint64_t end_rec, VALUE_T* values, uint64_t num_values, const std::array<uint64_t, values_size<VALUE_T>()>& num_bytes_single_value, int32_t suffix_len, uint64_t single_suf_elem_bytes) noexcept
 		{
+			int32_t pos_a = static_cast<int32_t>(SIZE * 8 - 1);
+			int32_t pos_a_end = pos_a - static_cast<int32_t>((suffix_len + 3) / 4) + 1;
+
+			std::ptrdiff_t begin_idx = static_cast<std::ptrdiff_t>(first_rec);
+			std::ptrdiff_t end_idx = static_cast<std::ptrdiff_t>(end_rec) - 1;
+
+			//suffix - the k-mer at ptr: < 0, 0 or > 0; if they are equal, ptr is moved to the values of the record
+			auto compare = [&](const uint8_t*& ptr) -> int
+			{
+				for (int32_t pos = pos_a; pos >= pos_a_end; --pos)
+				{
+					const int diff = static_cast<int>(suffix.get_byte(pos)) - static_cast<int>(*ptr++);
+					if (diff)
+						return diff;
+				}
+				return 0;
+			};
+
+			//The last records are checked one after another: they are in a few cache lines in order, and the branches of a
+			//binary search cannot be predicted.
+			constexpr std::ptrdiff_t linear_recs = 32;
+			while (end_idx - begin_idx >= linear_recs)
+			{
+				const std::ptrdiff_t mid_idx = (begin_idx + end_idx) / 2;
+				const uint8_t* ptr = data + mid_idx * single_suf_elem_bytes;
+				const int res = compare(ptr);
+				if (res == 0)
+				{
+					detail::LoadValues(values, num_values, ptr, num_bytes_single_value);
+					return true;
+				}
+				if (res > 0)
+					begin_idx = mid_idx + 1;
+				else
+					end_idx = mid_idx - 1;
+			}
+			for (; begin_idx <= end_idx; ++begin_idx)
+			{
+				const uint8_t* ptr = data + begin_idx * single_suf_elem_bytes;
+				const int res = compare(ptr);
+				if (res == 0)
+				{
+					detail::LoadValues(values, num_values, ptr, num_bytes_single_value);
+					return true;
+				}
+				if (res < 0) //the records are sorted: the k-mer is not there
+					break;
+			}
+			detail::SetZeros(values, num_values);
+			return false;
+		}
+
+		//mkokot_TODO: in general regarding disk based, this is rather experimental, I'm not sure maybe I should be openning archive in a different way/mode for performance
+		template<unsigned SIZE, typename VALUE_T>
+		bool check_kmer_binary_search_disk(const CKmer<SIZE>& suffix, uint64_t begin, uint64_t end, archive_input_t* archive, int stream_id, VALUE_T* values, uint64_t num_values, const std::array<uint64_t, values_size<VALUE_T>()>& num_bytes_single_value, int32_t suffix_len, uint64_t single_suf_elem_bytes)
+		{
+			//uint64_t begin = 0;
+			//uint64_t end = total_kmers * single_suf_elem_bytes;
 			if (begin == end)
 			{
 				detail::SetZeros(values, num_values);
 				return false;
 			}
 			end -= single_suf_elem_bytes;
-			int32_t pos_a = (suffix_len + 3) / 4 - 1;
+			int32_t pos_a = static_cast<int32_t>(SIZE * 8 - 1);
+			int32_t pos_a_end = pos_a - static_cast<int32_t>((suffix_len + 3) / 4) + 1;
 
 			std::ptrdiff_t begin_idx = 0;
 			std::ptrdiff_t end_idx = (end - begin) / single_suf_elem_bytes;
@@ -29,12 +94,19 @@ namespace kmcdb
 			while (begin_idx <= end_idx)
 			{
 				std::ptrdiff_t mid_idx = (begin_idx + end_idx) / 2;
-				const uint8_t* ptr = begin + mid_idx * single_suf_elem_bytes;
+				thread_local std::vector<uint8_t> data;
+				data.clear();
+				//mkokot_TODO: actually, if nto enough is read, it may be in the next part (I think it should not because I think we guarantee to always store full records in a single part)
+				//but if this ever first maybe we should just change this to read in the loop
+				if (not archive->get_excerpt(stream_id, single_suf_elem_bytes, begin + mid_idx * single_suf_elem_bytes, data))
+					throw std::runtime_error("Cannot read k-mers from disk (archive::get_excerpt returned false)");
+				//const uint8_t* ptr = begin + mid_idx * single_suf_elem_bytes;
+				const uint8_t* ptr = data.data();
 				int32_t pos = pos_a;
 
 				uint8_t byte{};
 				uint8_t x{};
-				while (pos >= 0)
+				while (pos >= pos_a_end)
 				{
 					byte = suffix.get_byte(pos--);
 					x = *ptr++;
@@ -43,7 +115,7 @@ namespace kmcdb
 				}
 				if (byte == x)
 				{
-					assert(pos + 1 == 0);
+					assert(pos + 1 == pos_a_end);
 					detail::LoadValues(values, num_values, ptr, num_bytes_single_value);
 					return true;
 				}
@@ -54,6 +126,58 @@ namespace kmcdb
 			}
 			detail::SetZeros(values, num_values);
 			return false;
+		}
+
+		//the whole stream (of expected_size bytes) into data. With get_sub_part_concurrent: it reads without the mutex of the archive
+		//(get_sub_part and get_part hold it), so many threads load bins at the same time.
+		inline void load_stream(archive_input_t* archive, int stream_id, const std::string& stream_name, uint8_t* data, uint64_t expected_size)
+		{
+			uint64_t loaded = 0;
+			while (loaded < expected_size)
+			{
+				int part_id, sub_part_id;
+				size_t size{};
+				uint64_t metadata;
+				if (!archive->get_sub_part_concurrent(stream_id, expected_size - loaded, part_id, sub_part_id, data + loaded, size, metadata))
+					throw std::runtime_error("Cannot read stream " + stream_name + ": " + std::to_string(loaded) + " of " + std::to_string(expected_size) + " bytes read");
+				loaded += size;
+			}
+		}
+
+		//moves the records of [first_rec, end_rec) for which keep(values) is true, in order, to record n_kept and the next ones
+		//(n_kept <= first_rec), returns the new n_kept. Runs of kept records are moved at once.
+		template<typename VALUE_T>
+		uint64_t keep_records(uint8_t* data, uint64_t first_rec, uint64_t end_rec, uint64_t n_kept, uint64_t num_bytes_kmer, uint64_t num_values,
+			const std::array<uint64_t, values_size<VALUE_T>()>& num_bytes_single_value, uint64_t single_elem_bytes, std::vector<VALUE_T>& values, const auto& keep)
+		{
+			auto move_run = [&](uint64_t begin, uint64_t end) {
+				if (begin != n_kept && begin != end)
+					std::memmove(data + n_kept * single_elem_bytes, data + begin * single_elem_bytes, (end - begin) * single_elem_bytes);
+				n_kept += end - begin;
+			};
+			uint64_t run_begin = first_rec;
+			for (uint64_t i = first_rec; i < end_rec; ++i)
+			{
+				const uint8_t* ptr = data + i * single_elem_bytes + num_bytes_kmer;
+				detail::LoadValues(values.data(), num_values, ptr, num_bytes_single_value);
+				if (!keep(static_cast<const VALUE_T*>(values.data())))
+				{
+					move_run(run_begin, i);
+					run_begin = i + 1;
+				}
+			}
+			move_run(run_begin, end_rec);
+			return n_kept;
+		}
+
+		//data with its first new_size of old_size bytes, the rest of the memory is freed
+		inline void shrink_data(std::unique_ptr<uint8_t[]>& data, uint64_t old_size, uint64_t new_size)
+		{
+			if (new_size == old_size)
+				return;
+			auto smaller = std::make_unique_for_overwrite<uint8_t[]>(new_size);
+			std::memcpy(smaller.get(), data.get(), new_size);
+			data = std::move(smaller);
 		}
 
 		template<typename VALUE_T>
@@ -70,6 +194,7 @@ namespace kmcdb
 
 			BinMetadata bin_metadata{};
 		public:
+			using ValueType = VALUE_T;
 			BinReaderBase(uint64_t bin_id,
 				archive_input_t* archive,
 				uint64_t kmer_len,
@@ -88,8 +213,9 @@ namespace kmcdb
 				std::vector<uint8_t> serialized_bin_metadata;
 				uint64_t tmp;
 				//mkokot_TODO: w takich miejscach gdzie mi archive moze zwrocic false, wypadaloby pobrac tez kod bledu i komunikat bledu i dokleic do komunikatu wyjatku
+				archive->rewind(metadata_stream_id); // needed if we have a single MetadataReader object and use it to create readers multiple times
 				if (!archive->get_part(metadata_stream_id, serialized_bin_metadata, tmp))
-					throw std::runtime_error("Stream" + stream_names::BinMetadata(bin_id) + " is empty");
+					throw std::runtime_error("Stream " + stream_names::BinMetadata(bin_id) + " is empty");
 
 				bin_metadata.load(serialized_bin_metadata);
 
@@ -227,7 +353,7 @@ namespace kmcdb
 				int part_id;
 				int sub_part_id;
 				uint64_t meta;
-				if (!archive->get_sub_part(stream_id, max_single_read_size, part_id, sub_part_id, current_pack.data, meta))
+				if (!archive->get_sub_part_concurrent(stream_id, max_single_read_size, part_id, sub_part_id, current_pack.data, meta))
 				{
 					current_pack.free_mem();
 					return false;
@@ -235,7 +361,7 @@ namespace kmcdb
 				current_pack.read_pos = 0;
 			}
 			const uint8_t* ptr = current_pack.data.data() + current_pack.read_pos;
-			kmer.load_from_left_aligned(ptr, kmer_len);
+			kmer.load(ptr, kmer_len);
 			current_pack.read_pos += ptr - (current_pack.data.data() + current_pack.read_pos);
 
 			detail::LoadValues(values, num_values, current_pack.data, current_pack.read_pos, this->num_bytes_single_value);
@@ -264,30 +390,47 @@ namespace kmcdb
 		{
 			if (!flat_data)
 				throw std::runtime_error("Cannot allocate memory for bin random access");
-			uint8_t* ptr = flat_data.get();
-			size_t size{};
-			uint64_t metadata;
-			while (archive->get_part(this->stream_id, ptr, size, metadata))
-				ptr += size;
+			detail::load_stream(archive, this->stream_id, stream_names::Bin(bin_id), flat_data.get(), this->bin_metadata.total_kmers * this->single_elem_bytes);
+		}
 
-			assert(ptr - flat_data.get() == static_cast<std::ptrdiff_t>(this->bin_metadata.total_kmers * this->single_elem_bytes));
+		//only k-mers for which keep(const VALUE_T* values) is true stay in memory, CheckKmer does not find the others. Not const:
+		//before the lookups.
+		void KeepOnly(const auto& keep)
+		{
+			std::vector<VALUE_T> values(this->num_values);
+			uint64_t& total_kmers = this->bin_metadata.total_kmers;
+			const uint64_t n_kept = detail::keep_records(flat_data.get(), 0, total_kmers, 0, this->bytes_for_kmer, this->num_values,
+				this->num_bytes_single_value, this->single_elem_bytes, values, keep);
+			detail::shrink_data(flat_data, total_kmers * this->single_elem_bytes, n_kept * this->single_elem_bytes);
+			total_kmers = n_kept;
 		}
 
 		template<unsigned SIZE>
 		bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const noexcept
 		{
-			auto start_ptr = flat_data.get();
-			auto end_ptr = flat_data.get() + this->bin_metadata.total_kmers * this->single_elem_bytes;
+			return detail::check_kmer_binary_search(kmer, flat_data.get(), 0, this->bin_metadata.total_kmers, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(this->kmer_len), this->single_elem_bytes);
+		}
+	};
 
-			//mkokot_TODO: since as for now my binary representation of CKmer is right aligned i need to SHL sometimes
-			auto copy = kmer;
-			if (this->kmer_len % 4)
-				copy.SHL(4 - this->kmer_len % 4);
+	//This is for sorted representation, works similar as BinReaderSortedPlainForRandomAccess, but instead of loading into memory it reads from disk, so it is more memory efficient, but slower
+	template<typename VALUE_T>
+	class BinReaderSortedPlainForDiskBasedRandomAccess : public detail::BinReaderSortedPlainBase<VALUE_T>
+	{
+	public:
+		BinReaderSortedPlainForDiskBasedRandomAccess(uint64_t bin_id,
+			archive_input_t* archive,
+			uint64_t kmer_len,
+			uint64_t num_values,
+			const std::vector<uint64_t>& num_bytes_single_value) :
+			detail::BinReaderSortedPlainBase<VALUE_T>(bin_id, archive, kmer_len, num_values, num_bytes_single_value)
+		{
 
-			//but when this will change the code below should just work and the `copy` variable and SHL is not needed
-			//return detail::check_kmer_binary_search(kmer, start_ptr, end_ptr, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(this->kmer_len), this->single_elem_bytes);
+		}
 
-			return detail::check_kmer_binary_search(copy, start_ptr, end_ptr, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(this->kmer_len), this->single_elem_bytes);
+		template<unsigned SIZE>
+		bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
+		{
+			return detail::check_kmer_binary_search_disk(kmer, 0, this->bin_metadata.total_kmers * this->single_elem_bytes, this->archive, this->stream_id, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(this->kmer_len), this->single_elem_bytes);
 		}
 	};
 
@@ -376,7 +519,7 @@ namespace kmcdb
 
 			uint8_t* ptr = reinterpret_cast<uint8_t*>(current_pack_lut.data.data());
 			size_t readed{};
-			if (!archive->get_sub_part(stream_id_LUT, max_single_read_size_lut, part_id, sub_part_id, ptr, readed, meta))
+			if (!archive->get_sub_part_concurrent(stream_id_LUT, max_single_read_size_lut, part_id, sub_part_id, ptr, readed, meta))
 				return false;
 
 			assert(readed % sizeof(uint64_t) == 0);
@@ -408,12 +551,9 @@ namespace kmcdb
 				++current_prefix;
 				if (current_pack_lut.data.size() == current_pack_lut.read_pos)
 				{
-					//size_t tmp;
+					//not the end of the bin (checked above), so the LUT cannot be read
 					if (!read_lut_pack())
-					{
-						assert(already_readed_kmers == bin_metadata.total_kmers);
-						return false;
-					}
+						throw std::runtime_error("Cannot read LUT of bin " + std::to_string(bin_id));
 					current_pack_lut.read_pos = 0;
 				}
 			}
@@ -423,17 +563,18 @@ namespace kmcdb
 				int part_id;
 				int sub_part_id;
 				uint64_t meta;
-				if (!archive->get_sub_part(stream_id_suf, max_single_read_size_suf, part_id, sub_part_id, current_pack_suf.data, meta))
-					assert(false); //this should never happen because return false will be due to lut reading
+				if (!archive->get_sub_part_concurrent(stream_id_suf, max_single_read_size_suf, part_id, sub_part_id, current_pack_suf.data, meta))
+					throw std::runtime_error("Cannot read k-mers of bin " + std::to_string(bin_id)); //not the end of the bin (checked above)
 
 				current_pack_suf.read_pos = 0;
 			}
 
 			const uint8_t* ptr = current_pack_suf.data.data() + current_pack_suf.read_pos;
-			kmer.load_from_left_aligned(ptr, kmer_len - lut_prefix_len);
+			kmer.load(ptr, kmer_len - lut_prefix_len);
 			current_pack_suf.read_pos += ptr - (current_pack_suf.data.data() + current_pack_suf.read_pos);
+			kmer.SHR(static_cast<uint32_t>(lut_prefix_len));
 
-			kmer.set_prefix(current_prefix, static_cast<uint32_t>((kmer_len - lut_prefix_len) * 2));
+			kmer.set_prefix(current_prefix, static_cast<uint32_t>(lut_prefix_len));
 			detail::LoadValues(values, num_values, current_pack_suf.data, current_pack_suf.read_pos, this->num_bytes_single_value);
 
 			++already_readed_kmers;
@@ -529,39 +670,75 @@ namespace kmcdb
 			if (!LUT)
 				throw std::runtime_error("Cannot allocate memory for bin random access (LUT)");
 
-			uint8_t* ptr = flat_data.get();
-			size_t size{};
-			uint64_t metadata;
-			while (archive->get_part(stream_id_suf, ptr, size, metadata))
-				ptr += size;
-
-			assert(ptr - flat_data.get() == static_cast<std::ptrdiff_t>(
-				this->bin_metadata.total_kmers * this->single_suf_elem_bytes));
+			detail::load_stream(archive, stream_id_suf, stream_names::BinSufData(bin_id), flat_data.get(), bin_metadata.total_kmers * single_suf_elem_bytes);
 
 			//load LUT
 			size_t lut_elems = (1ull << (2 * lut_prefix_len)) + 1; //+1 guard
 
-			size_t size_loaded{};
-			while (true)
-			{
-				uint64_t tmp;
-				size_t size_loaded_part;
-				if (!archive->get_part(stream_id_LUT, reinterpret_cast<uint8_t*>(
-						LUT.get()) + size_loaded, size_loaded_part, tmp))
-					break;
-
-				size_loaded += size_loaded_part;
-			}
-
-			assert(size_loaded == lut_elems * sizeof(uint64_t));
+			detail::load_stream(archive, stream_id_LUT, stream_names::BinLut(bin_id), reinterpret_cast<uint8_t*>(LUT.get()), lut_elems * sizeof(uint64_t));
 
 			if constexpr (std::endian::native == std::endian::little)
 				;
 			else if constexpr (std::endian::native == std::endian::big)
 				for (size_t i = 0; i < lut_elems; ++i)
-					refresh::serialization::bswap_uint64(LUT[i]);
+					LUT[i] = refresh::serialization::bswap_uint64(LUT[i]);
 			else
 				static_assert(!sizeof(VALUE_T), "Unknown endian");
+		}
+
+		//only k-mers for which keep(const VALUE_T* values) is true stay in memory, CheckKmer does not find the others. Not const:
+		//before the lookups.
+		void KeepOnly(const auto& keep)
+		{
+			std::vector<VALUE_T> values(num_values);
+			const uint64_t n_prefixes = 1ull << (2 * lut_prefix_len);
+			uint64_t n_kept = 0;
+			uint64_t first_rec = LUT[0];
+			for (uint64_t prefix = 0; prefix < n_prefixes; ++prefix)
+			{
+				const uint64_t end_rec = LUT[prefix + 1];
+				LUT[prefix] = n_kept;
+				n_kept = detail::keep_records(flat_data.get(), first_rec, end_rec, n_kept, bytes_for_kmer_suffix, num_values,
+					num_bytes_single_value, single_suf_elem_bytes, values, keep);
+				first_rec = end_rec;
+			}
+			LUT[n_prefixes] = n_kept;
+			detail::shrink_data(flat_data, bin_metadata.total_kmers * single_suf_elem_bytes, n_kept * single_suf_elem_bytes);
+			bin_metadata.total_kmers = n_kept;
+		}
+
+		//Prefetch for CheckKmer of kmer, in two steps (each some lookups ahead of CheckKmer, the LUT entry first, then the
+		//records: the second step reads the LUT entry). A caller looking up many k-mers overlaps their
+		//memory latencies so.
+		template<unsigned SIZE>
+		void PrefetchLUT(const CKmer<SIZE>& kmer) const noexcept
+		{
+			const uint64_t prefix = lut_prefix_len ? kmer.extract_prefix(static_cast<uint32_t>(lut_prefix_len)) : 0;
+			refresh::prefetch_t0(LUT.get() + prefix);
+		}
+
+		//the cache lines of the records of the LUT entry of kmer (at most 4: the middle and quarters of a longer range)
+		template<unsigned SIZE>
+		void PrefetchRecords(const CKmer<SIZE>& kmer) const noexcept
+		{
+			const uint64_t prefix = lut_prefix_len ? kmer.extract_prefix(static_cast<uint32_t>(lut_prefix_len)) : 0;
+			const uint8_t* begin = flat_data.get() + single_suf_elem_bytes * LUT[prefix];
+			const uint8_t* end = flat_data.get() + single_suf_elem_bytes * LUT[prefix + 1];
+			constexpr std::ptrdiff_t line = 64;
+			if (end - begin <= 4 * line)
+			{
+				for (const uint8_t* p = begin; p < end; p += line)
+					refresh::prefetch_t0(p);
+				if (begin < end)
+					refresh::prefetch_t0(end - 1); //the last line, if the range is not aligned
+			}
+			else
+			{
+				const std::ptrdiff_t quarter = (end - begin) / 4;
+				refresh::prefetch_t0(begin + 2 * quarter);
+				refresh::prefetch_t0(begin + quarter);
+				refresh::prefetch_t0(begin + 3 * quarter);
+			}
 		}
 
 		template<unsigned SIZE>
@@ -569,8 +746,7 @@ namespace kmcdb
 		{
 			uint64_t prefix = 0;
 			if (lut_prefix_len)
-				prefix = kmer.remove_suffix(static_cast<uint32_t>
-					(2 * (kmer_len - lut_prefix_len)));
+				prefix = kmer.extract_prefix(static_cast<uint32_t>(lut_prefix_len));
 
 			assert(prefix <= ((1ull << (2 * lut_prefix_len)) + 1));
 
@@ -588,15 +764,107 @@ namespace kmcdb
 				return true;
 			}
 
-			auto start_ptr = flat_data.get() + single_suf_elem_bytes * LUT[prefix];
-			auto end_ptr = flat_data.get() + single_suf_elem_bytes * LUT[prefix + 1];
-
-			CKmer<SIZE> mask;
-			mask.set_n_1(static_cast<uint32_t>(2 * (kmer_len - lut_prefix_len)));
 			CKmer<SIZE> suffix = kmer;
-			suffix.mask(mask);
+			suffix.SHL(static_cast<uint32_t>(lut_prefix_len));
 
-			return detail::check_kmer_binary_search(suffix, start_ptr, end_ptr, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(kmer_len - lut_prefix_len), single_suf_elem_bytes);
+			return detail::check_kmer_binary_search(suffix, flat_data.get(), LUT[prefix], LUT[prefix + 1], values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(kmer_len - lut_prefix_len), single_suf_elem_bytes);
+		}
+	};
+
+
+	template<typename VALUE_T>
+	class BinReaderSortedWithLUTForDiskBasedRandomAccess : public detail::BinReaderSortedWithLUTBase<VALUE_T>
+	{
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::archive;
+
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::stream_id_suf;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::stream_id_LUT;
+
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::kmer_len;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::num_values;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::lut_prefix_len;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::bytes_for_kmer_suffix;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::num_bytes_single_value;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::single_suf_elem_bytes;
+		using detail::BinReaderSortedWithLUTBase<VALUE_T>::bin_metadata;
+
+		uint64_t get_lut_elem(uint64_t prefix) const
+		{
+			assert(prefix <= ((1ull << (2 * lut_prefix_len)) + 1));
+
+			uint64_t res;
+			size_t loaded_size;
+			//mkokot_TODO: actually, if nto enough is read, it may be in the next part (I think it should not because I think we guarantee to always store full records in a single part)
+			//but if this ever first maybe we should just change this to read in the loop
+			if (not archive->get_excerpt(stream_id_LUT, sizeof(res), sizeof(uint64_t) * prefix, reinterpret_cast<uint8_t*>(&res), loaded_size))
+				throw std::runtime_error("Cannot read LUT record from disk (archive::get_excerpt returned false)");
+
+			if constexpr (std::endian::native == std::endian::little)
+				;
+			else if constexpr (std::endian::native == std::endian::big)
+				res = refresh::serialization::bswap_uint64(res);
+			else
+				static_assert(!sizeof(VALUE_T), "Unknown endian");
+
+			return res;
+		}
+	public:
+		BinReaderSortedWithLUTForDiskBasedRandomAccess(uint64_t bin_id,
+			archive_input_t* archive,
+			uint64_t kmer_len,
+			uint64_t num_values,
+			uint64_t lut_prefix_len,
+			const std::vector<uint64_t>& num_bytes_single_value) :
+			detail::BinReaderSortedWithLUTBase<VALUE_T>(
+				bin_id,
+				archive,
+				kmer_len,
+				num_values,
+				lut_prefix_len,
+				num_bytes_single_value)
+		{
+
+		}
+
+		template<unsigned SIZE>
+		bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
+		{
+			uint64_t prefix = 0;
+			if (lut_prefix_len)
+				prefix = kmer.extract_prefix(static_cast<uint32_t>(lut_prefix_len));
+
+			assert(prefix <= ((1ull << (2 * lut_prefix_len)) + 1));
+
+			auto lut_start = get_lut_elem(prefix);
+			auto lut_end = get_lut_elem(prefix + 1);
+
+			//whole k-mer is in lut
+			if (this->kmer_len == this->lut_prefix_len)
+			{
+				if (lut_start == lut_end)
+				{
+					detail::SetZeros(values, this->num_values);
+					return false;
+				}
+				//found
+				thread_local std::vector<uint8_t> data;
+				data.clear();
+
+				if (single_suf_elem_bytes) // is there even anything to read? maybe we just have k-mers fully stored in LUT and no values
+					if (not archive->get_excerpt(stream_id_suf, single_suf_elem_bytes, lut_start * single_suf_elem_bytes, data))
+						throw std::runtime_error("Cannot read counts from disk (archive::get_excerpt returned false)");
+				const uint8_t* ptr = data.data();
+				detail::LoadValues(values, this->num_values, ptr, this->num_bytes_single_value);
+				return true;
+			}
+
+			auto start = single_suf_elem_bytes * lut_start;
+			auto end = single_suf_elem_bytes * lut_end;
+
+			CKmer<SIZE> suffix = kmer;
+			suffix.SHL(static_cast<uint32_t>(lut_prefix_len));
+
+			return detail::check_kmer_binary_search_disk(suffix, start, end, archive, stream_id_suf, values, this->num_values, this->num_bytes_single_value, static_cast<int32_t>(kmer_len - lut_prefix_len), single_suf_elem_bytes);
 		}
 	};
 }

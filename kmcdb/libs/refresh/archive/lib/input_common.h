@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
 #include <cassert>
 
 namespace refresh
@@ -50,6 +51,12 @@ namespace refresh
 			{
 				return active;
 			}
+
+			// *******************************************************************************************
+			// Positional (concurrent) read of size bytes: it does not change the current position and may be called
+			// from many threads at once (also concurrently with one thread using the sequential interface, and in
+			// the reopen mode also outside transactions).
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const = 0;
 
 			// *******************************************************************************************
 			virtual bool close() = 0;

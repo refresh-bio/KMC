@@ -9,6 +9,9 @@
 
 #ifdef _WIN32
 // Windows
+#ifndef NOMINMAX
+#define NOMINMAX		// no min and max macros
+#endif
 #include <windows.h>
 #include <io.h>
 #else
@@ -20,6 +23,7 @@
 #endif
 
 #include "input_common.h"
+#include "positional_file.h"
 
 namespace refresh
 {
@@ -38,6 +42,7 @@ namespace refresh
 
 			FileHandleType file_handle = INVALID_HANDLE;
 			FileHandleType map_handle = INVALID_HANDLE;
+			positional_file pos_file;		// for read_at(), uses file_handle
 
 			uint8_t* segment = nullptr;
 
@@ -98,14 +103,16 @@ namespace refresh
 				// POSIX: mmap 
 				void *addr = mmap(NULL, segment_filled, PROT_READ, MAP_SHARED, file_handle, segment_start);
 
-				if (addr == NULL)
+				if (addr == MAP_FAILED)
 				{
 					segment = nullptr;
+					segment_filled = 0;
 					return false;
 				}
 
-				// Optional optimization 
-				madvise(addr, segment_filled, MADV_SEQUENTIAL);
+				// No MADV_SEQUENTIAL: an archive holds the parts of many streams one after another, and readers of several
+				// streams jump between segments. With the hint such reading from a cold cache was several times slower (the
+				// measurements are in the commit that removed it).
 #endif
 
 				segment = static_cast<uint8_t*>(addr);
@@ -119,8 +126,8 @@ namespace refresh
 			bool open(const std::string &file_name)
 			{
 #ifdef _WIN32
-				file_handle = CreateFileA(
-					file_name.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+				// FILE_FLAG_OVERLAPPED: for read_at() (see positional_file). The mapping does not depend on it.
+				file_handle = create_file(file_name, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED);
 				/*				if (hFile == INVALID_HANDLE_VALUE) {
 				//					std::cerr << "CreateFile error: " << GetLastError() << std::endl;
 									active = false;
@@ -147,6 +154,9 @@ namespace refresh
 #endif
 
 				active = file_handle != INVALID_HANDLE;
+
+				if (active)
+					pos_file.attach(file_handle);
 
 				return active;
 			}
@@ -186,8 +196,10 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool close()
+			virtual bool close() final
 			{
+				pos_file.close();
+
 				if (file_handle != INVALID_HANDLE)
 				{
 #ifdef _WIN32
@@ -217,7 +229,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool get(uint8_t& x)
+			virtual bool get(uint8_t& x) final
 			{
 				if (in_segment_pos < segment_filled)
 				{
@@ -242,7 +254,7 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual bool read_uint(const int no_bytes, uint64_t& x)
+			virtual bool read_uint(const int no_bytes, uint64_t& x) final
 			{
 				uint64_t shift = 0;
 				x = 0;
@@ -261,7 +273,7 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual size_t read(uint8_t* ptr, size_t size)
+			virtual size_t read(uint8_t* ptr, size_t size) final
 			{
 				if (segment_start + in_segment_pos + size > f_size)
 					size = f_size - (segment_start + in_segment_pos);
@@ -295,14 +307,14 @@ namespace refresh
 			}
 			
 			// *******************************************************************************************
-			virtual bool eof() const
+			virtual bool eof() const final
 			{
 //				return before_buffer_bytes + buffer_pos >= f_pos;			// !!! Was it a bug ?
 				return segment_start + in_segment_pos >= f_size;
 			}
 			
 			// *******************************************************************************************
-			virtual bool seek(const size_t requested_pos)
+			virtual bool seek(const size_t requested_pos) final
 			{
 				if (requested_pos > f_size)
 					return false;
@@ -315,6 +327,17 @@ namespace refresh
 				f_pos = requested_pos;
 
 				return true;
+			}
+
+			// *******************************************************************************************
+			// Reads the file directly, not through the mapped window: the window is shared, so threads reading distant
+			// places of the file would have to wait for each other and map it again for almost every read
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const
+			{
+				if (pos > f_size || size > f_size - pos)
+					return false;
+
+				return pos_file.read_at(pos, ptr, size);
 			}
 		};
 
@@ -345,7 +368,7 @@ namespace refresh
 			{}
 
 			// *******************************************************************************************
-			virtual bool start_transaction()
+			virtual bool start_transaction() final
 			{
 				if (in_transaction)
 					return false;
@@ -363,7 +386,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool stop_transaction()
+			virtual bool stop_transaction() final
 			{
 				if (!in_transaction)
 					return false;
@@ -376,6 +399,208 @@ namespace refresh
 
 				active = true;		// close() sets active=false but we want to stay active in reopen mode
 				
+				return true;
+			}
+
+			// *******************************************************************************************
+			// The file of the sequential interface is open only inside transactions (of one thread), so each
+			// positional read opens the file for itself
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const final
+			{
+				if (pos > f_size || size > f_size - pos)
+					return false;
+
+				positional_file file;
+
+				return file.open(file_name) && file.read_at(pos, ptr, size);
+			}
+		};
+
+		// *******************************************************************************************
+		// Whole file mapped into memory at once (64-bit address space). No state besides the position,
+		// so positional reads (read_at) are lock-free. With prefetch the OS is asked to read the file ahead.
+		// *******************************************************************************************
+		class input_file_memory_mapped_whole : public input_common
+		{
+#ifdef _WIN32
+			HANDLE file_handle = INVALID_HANDLE_VALUE;
+			HANDLE map_handle = NULL;
+#endif
+			const uint8_t* data = nullptr;
+
+		public:
+			// *******************************************************************************************
+			input_file_memory_mapped_whole(const std::string& file_name, const bool prefetch = false) :
+				input_common()
+			{
+				std::error_code ec;
+				std::filesystem::path fp(file_name);
+
+				if (!std::filesystem::exists(fp, ec))
+					return;
+
+				f_size = std::filesystem::file_size(fp, ec);
+				if (ec)
+					return;
+				f_pos = 0;
+
+#ifdef _WIN32
+				file_handle = CreateFileA(file_name.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 
+					prefetch ? FILE_FLAG_SEQUENTIAL_SCAN : FILE_ATTRIBUTE_NORMAL, NULL);
+				if (file_handle == INVALID_HANDLE_VALUE)
+					return;
+
+				if (f_size)
+				{
+					map_handle = CreateFileMapping(file_handle, NULL, PAGE_READONLY, 0, 0, NULL);
+					if (map_handle == NULL)
+					{
+						CloseHandle(file_handle);
+						file_handle = INVALID_HANDLE_VALUE;
+						return;
+					}
+
+					void* addr = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+					if (addr == NULL)
+					{
+						CloseHandle(map_handle);
+						CloseHandle(file_handle);
+						map_handle = NULL;
+						file_handle = INVALID_HANDLE_VALUE;
+						return;
+					}
+
+					data = static_cast<const uint8_t*>(addr);
+				}
+#else
+				int fd = ::open(file_name.c_str(), O_RDONLY);
+				if (fd < 0)
+					return;
+
+				if (f_size)
+				{
+					void* addr = mmap(NULL, f_size, PROT_READ, MAP_PRIVATE, fd, 0);
+					if (addr == MAP_FAILED)
+					{
+						::close(fd);
+						return;
+					}
+
+					if (prefetch)
+						madvise(addr, f_size, MADV_WILLNEED);
+
+					data = static_cast<const uint8_t*>(addr);
+				}
+
+				::close(fd);			// the mapping stays valid
+#endif
+
+				active = true;
+			}
+
+			// *******************************************************************************************
+			virtual ~input_file_memory_mapped_whole()
+			{
+				close();
+			}
+
+			// *******************************************************************************************
+			// Pointer to the whole file contents (nullptr for empty or not opened file)
+			const uint8_t* whole_data() const
+			{
+				return data;
+			}
+
+			// *******************************************************************************************
+			virtual bool close() final
+			{
+#ifdef _WIN32
+				if (data)
+					UnmapViewOfFile(data);
+				if (map_handle != NULL)
+					CloseHandle(map_handle);
+				if (file_handle != INVALID_HANDLE_VALUE)
+					CloseHandle(file_handle);
+				map_handle = NULL;
+				file_handle = INVALID_HANDLE_VALUE;
+#else
+				if (data)
+					munmap(const_cast<uint8_t*>(data), f_size);
+#endif
+				data = nullptr;
+				active = false;
+
+				return true;
+			}
+
+			// *******************************************************************************************
+			virtual bool get(uint8_t& x) final
+			{
+				if (f_pos >= f_size)
+					return false;
+
+				x = data[f_pos++];
+
+				return true;
+			}
+
+			// *******************************************************************************************
+			virtual bool read_uint(const int no_bytes, uint64_t& x) final
+			{
+				if (f_pos + no_bytes > f_size)
+				{
+					f_pos = f_size;
+					return false;
+				}
+
+				uint64_t shift = 0;
+				x = 0;
+
+				for (int i = 0; i < no_bytes; ++i, shift += 8)
+					x += ((uint64_t)data[f_pos++]) << shift;
+
+				return true;
+			}
+
+			// *******************************************************************************************
+			virtual size_t read(uint8_t* ptr, size_t size) final
+			{
+				if (f_pos + size > f_size)
+					size = f_size - f_pos;
+
+				if (size)
+					memcpy(ptr, data + f_pos, size);
+				f_pos += size;
+
+				return size;
+			}
+
+			// *******************************************************************************************
+			virtual bool eof() const final
+			{
+				return f_pos >= f_size;
+			}
+
+			// *******************************************************************************************
+			virtual bool seek(const size_t requested_pos) final
+			{
+				if (requested_pos > f_size)
+					return false;
+
+				f_pos = requested_pos;
+
+				return true;
+			}
+
+			// *******************************************************************************************
+			virtual bool read_at(const size_t pos, uint8_t* ptr, const size_t size) const final
+			{
+				if (!active || pos > f_size || size > f_size - pos)
+					return false;
+
+				if (size)
+					memcpy(ptr, data + pos, size);
+
 				return true;
 			}
 		};

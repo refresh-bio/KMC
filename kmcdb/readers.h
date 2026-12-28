@@ -48,7 +48,7 @@ namespace kmcdb
 				if (!archive->get_part(stream_id, i, serialized, meta))
 					return false;
 				history_item.load(serialized);
-				return false;
+				return true;
 			}
 
 			bool Next(HistoryItem& history_item)
@@ -105,10 +105,11 @@ namespace kmcdb
 				if (names_sample_stream_id == -1)
 					return;
 
+				archive->rewind(names_sample_stream_id);
 				std::vector<uint8_t> serialized;
 				uint64_t meta;
 				if (!archive->get_part(names_sample_stream_id, serialized, meta))
-					throw std::runtime_error("Stream" + stream_names::SAMPLE_NAMES + " is empty");
+					throw std::runtime_error("Stream " + stream_names::SAMPLE_NAMES + " is empty");
 
 				sample_names.reserve(metadata.config.num_samples);
 
@@ -180,12 +181,12 @@ namespace kmcdb
 			//so it should work such that it allocates memory at first read (at bin level) and deallocates after the last read
 			//probably this will result in having all in memory only if we want final in sorted order
 			//maybe the issue is only to deallocate after last read, i.e. when NextKmer returns false
-			bins.reserve(metadata.config.num_bins);
-			for (uint64_t i = 0; i < metadata.config.num_bins; ++i)
+			bins.reserve(metadata.config.signature_config.num_bins);
+			for (uint64_t i = 0; i < metadata.config.signature_config.num_bins; ++i)
 				bins.emplace_back(std::make_unique<BinReaderSortedPlainForListing<VALUE_T>>(
 					i,
 					archive,
-					metadata.config.kmer_len,
+					metadata.config.signature_config.kmer_len,
 					metadata.config.num_samples,
 					metadata.config.num_bytes_single_value,
 					max_single_read_size));
@@ -197,45 +198,70 @@ namespace kmcdb
 		}
 	};
 
-	template<typename VALUE_T>
-	class ReaderSortedPlainForRandomAccess : public detail::ReaderSortedPlainBase<VALUE_T>
+	namespace detail
 	{
-		using detail::ReaderBase<VALUE_T>::metadata;
-		using detail::ReaderBase<VALUE_T>::archive;
-		std::vector<std::unique_ptr<BinReaderSortedPlainForRandomAccess<VALUE_T>>> bins{};
-	public:
-		ReaderSortedPlainForRandomAccess(MetadataReader& metadata_reader) :
-			detail::ReaderSortedPlainBase<VALUE_T>(metadata_reader)
+		//for_each_bin of the random access readers when none is given
+		struct OneAfterAnother
 		{
-			bins.reserve(metadata.config.num_bins);
-			for (uint64_t i = 0; i < metadata.config.num_bins; ++i)
-				bins.emplace_back(std::make_unique<BinReaderSortedPlainForRandomAccess<VALUE_T>>(
-					i,
-					archive,
-					metadata.config.kmer_len,
-					metadata.config.num_samples,
-					metadata.config.num_bytes_single_value));
-		}
+			void operator()(uint64_t n, const auto& task) const
+			{
+				for (uint64_t i = 0; i < n; ++i)
+					task(i);
+			}
+		};
 
-		// mkokot_TODO: this may be not needed, but there should be a method to search
-		// for the whole database, but bin id determination is not ready yet
-		BinReaderSortedPlainForRandomAccess<VALUE_T>* GetBin(uint32_t id)
+		template<typename VALUE_T, typename BIN_T>
+		class ReaderSortedPlainForRandomAccessCommon : public ReaderSortedPlainBase<VALUE_T>
 		{
-			return bins[id].get();
-		}
+			using detail::ReaderBase<VALUE_T>::metadata;
+			using detail::ReaderBase<VALUE_T>::archive;
+			const SignatureToBin signature_to_bin;
+			std::vector<std::unique_ptr<BIN_T>> bins{};
+		public:
+			ReaderSortedPlainForRandomAccessCommon(MetadataReader& metadata_reader) :
+				ReaderSortedPlainForRandomAccessCommon(metadata_reader, OneAfterAnother{}, [](BIN_T&) {})
+			{
+			}
+			//see MakeRandomAccessReader
+			ReaderSortedPlainForRandomAccessCommon(MetadataReader& metadata_reader, const auto& for_each_bin, const auto& prepare_bin) :
+				detail::ReaderSortedPlainBase<VALUE_T>(metadata_reader),
+				signature_to_bin(metadata.config.signature_config)
+			{
+				bins.resize(metadata.config.signature_config.num_bins);
+				for_each_bin(bins.size(), [&](uint64_t i) {
+					bins[i] = std::make_unique<BIN_T>(
+						i,
+						archive,
+						metadata.config.signature_config.kmer_len,
+						metadata.config.num_samples,
+						metadata.config.num_bytes_single_value);
+					prepare_bin(*bins[i]);
+				});
+			}
 
-		template<unsigned SIZE>
-		bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
-		{
-			//auto s = std::chrono::high_resolution_clock::now();
-			auto bin_id = get_bin_id(kmer, metadata.config.kmer_len,
-				metadata.config.signature_len, metadata.config.num_bins,
-				metadata.config.signature_selection_scheme,
-				metadata.config.signature_to_bin_mapping);
+			// mkokot_TODO: this may be not needed, but there should be a method to search
+			// for the whole database, but bin id determination is not ready yet
+			BIN_T* GetBin(uint32_t id)
+			{
+				return bins[id].get();
+			}
 
-			return bins[bin_id]->CheckKmer(kmer, values);
-		}
-	};
+			template<unsigned SIZE>
+			bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
+			{
+				//auto s = std::chrono::high_resolution_clock::now();
+				auto bin_id = get_bin_id(kmer, metadata.config.signature_config, signature_to_bin);
+
+				return bins[bin_id]->CheckKmer(kmer, values);
+			}
+		};
+	}
+
+	template<typename VALUE_T>
+	using ReaderSortedPlainForRandomAccess = detail::ReaderSortedPlainForRandomAccessCommon<VALUE_T, BinReaderSortedPlainForRandomAccess<VALUE_T>>;
+
+	template<typename VALUE_T>
+	using ReaderSortedPlainnForDiskBasedRandomAccess = detail::ReaderSortedPlainForRandomAccessCommon<VALUE_T, BinReaderSortedPlainForDiskBasedRandomAccess<VALUE_T>>;
 
 	template<typename VALUE_T>
 	class ReaderSortedWithLUTForListing : public detail::ReaderSortedWithLUTBase<VALUE_T>
@@ -248,12 +274,12 @@ namespace kmcdb
 			size_t max_single_read_size = 1ull << 20) : //mkokot_TODO: is this a good default?
 			detail::ReaderSortedWithLUTBase<VALUE_T>(metadata_reader)
 		{
-			bins.reserve(metadata.config.num_bins);
-			for (uint64_t i = 0; i < metadata.config.num_bins; ++i)
+			bins.reserve(metadata.config.signature_config.num_bins);
+			for (uint64_t i = 0; i < metadata.config.signature_config.num_bins; ++i)
 				bins.emplace_back(std::make_unique<BinReaderSortedWithLUTForListing<VALUE_T>>(
 					i,
 					archive,
-					metadata.config.kmer_len,
+					metadata.config.signature_config.kmer_len,
 					metadata.config.num_samples,
 					std::get<ConfigSortedWithLUT>(metadata.representation_config).lut_prefix_len,
 					metadata.config.num_bytes_single_value,
@@ -265,47 +291,67 @@ namespace kmcdb
 		}
 	};
 
-	template<typename VALUE_T>
-	class ReaderSortedWithLUTForRandomAccess : public detail::ReaderSortedWithLUTBase<VALUE_T>
+	namespace detail
 	{
-		using detail::ReaderBase<VALUE_T>::metadata;
-		using detail::ReaderBase<VALUE_T>::archive;
-		std::vector<std::unique_ptr<BinReaderSortedWithLUTForRandomAccess<VALUE_T>>> bins{};
-	public:
-		ReaderSortedWithLUTForRandomAccess(MetadataReader& metadata_reader) :
-			detail::ReaderSortedWithLUTBase<VALUE_T>(metadata_reader)
+		template<typename VALUE_T, typename BIN_T>
+		class ReaderSortedWithLUTForRandomAccessCommon : public detail::ReaderSortedWithLUTBase<VALUE_T>
 		{
-			bins.reserve(metadata.config.num_bins);
-			for (uint64_t i = 0; i < metadata.config.num_bins; ++i)
-				bins.emplace_back(std::make_unique<BinReaderSortedWithLUTForRandomAccess<VALUE_T>>(
-					i,
-					archive,
-					metadata.config.kmer_len,
-					metadata.config.num_samples,
-					std::get<ConfigSortedWithLUT>(metadata.representation_config).lut_prefix_len,
-					metadata.config.num_bytes_single_value));
-		}
+			using detail::ReaderBase<VALUE_T>::metadata;
+			using detail::ReaderBase<VALUE_T>::archive;
+			const SignatureToBin signature_to_bin;
+			std::vector<std::unique_ptr<BIN_T>> bins{};
+		public:
+			ReaderSortedWithLUTForRandomAccessCommon(MetadataReader& metadata_reader) :
+				ReaderSortedWithLUTForRandomAccessCommon(metadata_reader, OneAfterAnother{}, [](BIN_T&) {})
+			{
+			}
+			//see MakeRandomAccessReader
+			ReaderSortedWithLUTForRandomAccessCommon(MetadataReader& metadata_reader, const auto& for_each_bin, const auto& prepare_bin) :
+				detail::ReaderSortedWithLUTBase<VALUE_T>(metadata_reader),
+				signature_to_bin(metadata.config.signature_config)
+			{
+				bins.resize(metadata.config.signature_config.num_bins);
+				for_each_bin(bins.size(), [&](uint64_t i) {
+					bins[i] = std::make_unique<BIN_T>(
+						i,
+						archive,
+						metadata.config.signature_config.kmer_len,
+						metadata.config.num_samples,
+						std::get<ConfigSortedWithLUT>(metadata.representation_config).lut_prefix_len,
+						metadata.config.num_bytes_single_value);
+					prepare_bin(*bins[i]);
+				});
+			}
 
-		BinReaderSortedWithLUTForRandomAccess<VALUE_T>* GetBin(uint32_t id)
-		{
-			return bins[id].get();
-		}
+			BIN_T* GetBin(uint32_t id)
+			{
+				return bins[id].get();
+			}
 
-		template<unsigned SIZE>
-		bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
-		{
-			auto bin_id = get_bin_id(kmer, metadata.config.kmer_len,
-				metadata.config.signature_len, metadata.config.num_bins,
-				metadata.config.signature_selection_scheme,
-				metadata.config.signature_to_bin_mapping);
+			template<unsigned SIZE>
+			bool CheckKmer(const CKmer<SIZE>& kmer, VALUE_T* values) const
+			{
+				auto bin_id = get_bin_id(kmer, metadata.config.signature_config, signature_to_bin);
 
-			return bins[bin_id]->CheckKmer(kmer, values);
-		}
-	};
+				return bins[bin_id]->CheckKmer(kmer, values);
+			}
+		};
+	}
+
+	template<typename VALUE_T>
+	using ReaderSortedWithLUTForRandomAccess = detail::ReaderSortedWithLUTForRandomAccessCommon<VALUE_T, BinReaderSortedWithLUTForRandomAccess<VALUE_T>>;
+
+	template<typename VALUE_T>
+	using ReaderSortedWithLUTForDiskBasedRandomAccess = detail::ReaderSortedWithLUTForRandomAccessCommon<VALUE_T, BinReaderSortedWithLUTForDiskBasedRandomAccess<VALUE_T>>;
 
 	void DispatchValueType(MetadataReader& metadata_reader, const auto& callback)
 	{
 		const auto& value_types = detail::get_metadata_from_metadata_reader(metadata_reader).value_types;
+		if (value_types.empty())
+		{
+			callback.template operator() <std::tuple<>> ();
+			return;
+		}
 		if (value_types.size() > 1)
 			throw std::runtime_error("Error: DispatchValueType works only for a single value, not for tuples"); //of course this may be extended
 
@@ -338,17 +384,87 @@ namespace kmcdb
 	{
 		switch (detail::get_metadata_from_metadata_reader(metadata_reader).kmers_representation)
 		{
-		case detail::KmersRepresentation::SortedPlain:
+			case detail::KmersRepresentation::SortedPlain:
 			{
 				ReaderSortedPlainForListing<VALUE_T> reader{ metadata_reader };
 				callback(reader);
 				break;
 			}
 
-		case detail::KmersRepresentation::SortedWithLUT:
+			case detail::KmersRepresentation::SortedWithLUT:
 			{
 				ReaderSortedWithLUTForListing<VALUE_T> reader{ metadata_reader };
 				callback(reader);
+				break;
+			}
+		}
+	}
+
+	//reader with all bins loaded into memory (CheckKmer is const and can be called from many threads).
+	//for_each_bin(n, task) must call task(i) for all i < n, it may do it from many threads; prepare_bin(bin) is called for each
+	//bin after it is loaded, e.g. bin.KeepOnly, so only as many whole bins are in memory as there are threads.
+	template<typename VALUE_T>
+	void MakeRandomAccessReader(MetadataReader& metadata_reader, const auto& callback, const auto& for_each_bin, const auto& prepare_bin)
+	{
+		switch (detail::get_metadata_from_metadata_reader(metadata_reader).kmers_representation)
+		{
+			case detail::KmersRepresentation::SortedPlain:
+			{
+				ReaderSortedPlainForRandomAccess<VALUE_T> reader(metadata_reader, for_each_bin, prepare_bin);
+				callback(reader);
+				break;
+			}
+
+			case detail::KmersRepresentation::SortedWithLUT:
+			{
+				ReaderSortedWithLUTForRandomAccess<VALUE_T> reader(metadata_reader, for_each_bin, prepare_bin);
+				callback(reader);
+				break;
+			}
+		}
+	}
+
+	template<typename VALUE_T>
+	void MakeRandomAccessReader(MetadataReader& metadata_reader, const auto& callback)
+	{
+		MakeRandomAccessReader<VALUE_T>(metadata_reader, callback, detail::OneAfterAnother{}, [](auto&) {});
+	}
+
+	template<typename VALUE_T>
+	void MakeDiskBasedRandomAccessReader(MetadataReader& metadata_reader, const auto& callback)
+	{
+		switch (detail::get_metadata_from_metadata_reader(metadata_reader).kmers_representation)
+		{
+			case detail::KmersRepresentation::SortedPlain:
+			{
+				ReaderSortedPlainnForDiskBasedRandomAccess<VALUE_T> reader{ metadata_reader };
+				callback(reader);
+				break;
+			}
+
+			case detail::KmersRepresentation::SortedWithLUT:
+			{
+				ReaderSortedWithLUTForDiskBasedRandomAccess<VALUE_T> reader{ metadata_reader };
+				callback(reader);
+				break;
+			}
+		}
+	}
+
+	template<typename VALUE_T>
+	void GetListeningReaderType(MetadataReader& metadata_reader, const auto& callback)
+	{
+		switch (detail::get_metadata_from_metadata_reader(metadata_reader).kmers_representation)
+		{
+			case detail::KmersRepresentation::SortedPlain:
+			{
+				callback.template operator()<ReaderSortedPlainForListing<VALUE_T>>();
+				break;
+			}
+
+			case detail::KmersRepresentation::SortedWithLUT:
+			{
+				callback.template operator()<ReaderSortedWithLUTForListing<VALUE_T>>();
 				break;
 			}
 		}
@@ -358,7 +474,7 @@ namespace kmcdb
 	void DispatchForListening(MetadataReader& metadata_reader, const auto& callback)
 	{
 		kmcdb::DispatchValueType(metadata_reader, [&]<typename VALUE_T>() {
-			kmcdb::DispatchKmerSize<MAX_KMER_LEN>(metadata_reader.GetConfig().kmer_len, [&](auto SIZE) {
+			kmcdb::DispatchKmerSize<MAX_KMER_LEN>(metadata_reader.GetConfig().signature_config.kmer_len, [&](auto SIZE) {
 				kmcdb::MakeListeningReader<VALUE_T>(metadata_reader, [&](auto& reader)
 				{
 					callback.template operator() <VALUE_T>(SIZE, reader);

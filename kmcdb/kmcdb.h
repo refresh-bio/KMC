@@ -7,9 +7,10 @@
 
 #include "readers.h"
 #include "writers.h"
+#include "counts_histogram.h"
 
 //mkokot_TODO:
-// - add info about canonicality
+// - add info about canonicality - or is it there?
 
 //do napisania w readme
 //filozofia nazywania klas

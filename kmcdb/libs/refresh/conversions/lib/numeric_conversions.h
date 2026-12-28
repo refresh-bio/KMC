@@ -11,6 +11,9 @@
 #include <iterator>
 #include <cmath>
 
+#undef min
+#undef max
+
 #include "dragonbox.h"
 
 namespace refresh

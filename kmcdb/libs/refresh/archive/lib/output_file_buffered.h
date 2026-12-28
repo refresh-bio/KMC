@@ -3,6 +3,9 @@
 #include "output_common.h"
 #include "io_utils.h"
 
+#include <string>
+#include <vector>
+
 namespace refresh
 {
 	namespace io
@@ -10,7 +13,7 @@ namespace refresh
 		// *******************************************************************************************
 		// 
 		// *******************************************************************************************
-		class output_file_buffered : public output_common
+		class output_file_buffered_basic : public output_common
 		{
 		protected:
 			FILE* f{};
@@ -29,11 +32,11 @@ namespace refresh
 
 		public:
 			// *******************************************************************************************
-			output_file_buffered(const std::string& file_name, size_t buffer_size) :
+			output_file_buffered_basic(const std::string& file_name, size_t buffer_size) :
 				output_common(),
 				buffer_size(buffer_size)
 			{
-				f = fopen(file_name.c_str(), "wb");
+				f = refresh::io::fopen(file_name, "wb");
 
 				buffer.reserve(buffer_size);
 
@@ -41,13 +44,31 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			~output_file_buffered()
+			virtual ~output_file_buffered_basic()
+			{
+			}
+		};
+
+		// *******************************************************************************************
+		// 
+		// *******************************************************************************************
+		class output_file_buffered : public output_file_buffered_basic
+		{
+		public:
+			// *******************************************************************************************
+			output_file_buffered(const std::string& file_name, size_t buffer_size) :
+				output_file_buffered_basic(file_name, buffer_size)
+			{
+			}
+
+			// *******************************************************************************************
+			virtual ~output_file_buffered()
 			{
 				close();
 			}
 
 			// *******************************************************************************************
-			virtual bool close() 
+			virtual bool close() final
 			{
 				if (f)
 				{
@@ -55,9 +76,10 @@ namespace refresh
 						if (!flush_buffer())
 							return false;
 
-					if (fclose(f) != 0)
+					FILE* to_close = f;
+					f = nullptr;			// fclose() releases the stream even if it fails
+					if (std::fclose(to_close) != 0)
 						return false;
-					f = nullptr;
 				}
 
 				active = false;
@@ -66,7 +88,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual bool put(const uint8_t c) 
+			virtual bool put(const uint8_t c) final
 			{
 				buffer.emplace_back(c);
 
@@ -80,7 +102,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual size_t write(const uint8_t* ptr, const size_t n_bytes) 
+			virtual size_t write(const uint8_t* ptr, const size_t n_bytes) final
 			{
 				if (buffer.size() + n_bytes >= buffer_size)
 				{
@@ -98,7 +120,7 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			virtual size_t write_uint(const uint64_t val, const size_t n_bytes) 
+			virtual size_t write_uint(const uint64_t val, const size_t n_bytes) final
 			{
 				uint64_t x = val;
 
@@ -116,7 +138,7 @@ namespace refresh
 		// *******************************************************************************************
 		// 
 		// *******************************************************************************************
-		class output_file_buffered_reopen : public output_file_buffered
+		class output_file_buffered_reopen : public output_file_buffered_basic
 		{
 			std::string file_name;
 			bool in_transaction{};
@@ -124,7 +146,7 @@ namespace refresh
 		public:
 			// *******************************************************************************************
 			output_file_buffered_reopen(const std::string& file_name, const size_t buffer_size) :
-				output_file_buffered(file_name, buffer_size),
+				output_file_buffered_basic(file_name, buffer_size),
 				file_name(file_name)
 			{
 				// After creating the file it is closed and we are out-of-transaction
@@ -136,7 +158,36 @@ namespace refresh
 			}
 
 			// *******************************************************************************************
-			~output_file_buffered_reopen()
+			bool open_for_write(bool& opened_here)
+			{
+				opened_here = false;
+
+				if (f)
+					return true;
+
+				f = refresh::io::fopen(file_name, "ab");
+				if (!f)
+					return false;
+
+				opened_here = !in_transaction;		// inside a transaction the file stays open until stop_transaction()
+
+				return true;
+			}
+
+			// *******************************************************************************************
+			bool close_after_write(const bool opened_here)
+			{
+				if (!opened_here)
+					return true;
+
+				bool r = fclose(f) == 0;
+				f = nullptr;
+
+				return r;
+			}
+
+			// *******************************************************************************************
+			virtual ~output_file_buffered_reopen()
 			{
 				if (active && !buffer.empty())
 					close();
@@ -147,16 +198,17 @@ namespace refresh
 			{
 				if (!f)
 				{
-					f = fopen(file_name.c_str(), "ab");
+					f = refresh::io::fopen(file_name, "ab");
 					if (!f)
 						return false;
 
 					if (!flush_buffer())
 						return false;
 
-					if (fclose(f) != 0)
+					FILE* to_close = f;
+					f = nullptr;			// fclose() releases the stream even if it fails
+					if (std::fclose(to_close) != 0)
 						return false;
-					f = nullptr;
 				}
 
 				active = false;
@@ -190,8 +242,10 @@ namespace refresh
 				
 				if (f)					// file can be not opened due to delayed file open in start_transaction
 				{
-					fclose(f);
+					FILE* to_close = f;
 					f = nullptr;
+					if (std::fclose(to_close) != 0)
+						return false;
 				}
 
 				return true;
@@ -206,15 +260,17 @@ namespace refresh
 
 				if (buffer.size() == buffer_size)
 				{
-					if (!f && in_transaction)
-					{
-						f = fopen(file_name.c_str(), "ab");
-						if (!f)
-							return false;
-					}
-
-					if (!flush_buffer())
+					// Outside of a transaction (e.g. parts flushed by archive_output::close()) the file is opened only for this write
+					bool opened_here = false;
+					if (!open_for_write(opened_here))
 						return false;
+
+					bool ok = flush_buffer();
+
+					if (!close_after_write(opened_here))
+						return false;
+
+					return ok;
 				}
 
 				return true;
@@ -225,17 +281,14 @@ namespace refresh
 			{
 				if (buffer.size() + n_bytes >= buffer_size)
 				{
-					if (!f && in_transaction)
-					{
-						f = fopen(file_name.c_str(), "ab");
-						if (!f)
-							return false;
-					}
+					bool opened_here = false;
+					if (!open_for_write(opened_here))
+						return 0;
 
-					if (!flush_buffer())
-						return false;
-					if (refresh::io::fwrite(ptr, 1, n_bytes, f) != n_bytes)
-						return false;
+					bool ok = flush_buffer() && refresh::io::fwrite(ptr, 1, n_bytes, f) == n_bytes;
+
+					if (!close_after_write(opened_here) || !ok)
+						return 0;
 				}
 				else
 					buffer.insert(buffer.end(), ptr, ptr + n_bytes);

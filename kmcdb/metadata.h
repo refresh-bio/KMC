@@ -1,6 +1,7 @@
 #ifndef METADATA_H_
 #define METADATA_H_
 #include "utils.h"
+#include <variant>
 
 namespace kmcdb
 {
@@ -133,6 +134,8 @@ namespace kmcdb
 
 		inline std::string to_string(const std::vector<Value_Type>& vec)
 		{
+			if (vec.empty())
+				return "()"; //k-mers without values
 			if (vec.size() == 1)
 				return to_string(vec[0]);
 			else
@@ -151,7 +154,7 @@ namespace kmcdb
 	}
 	enum class SignatureToBinMapping
 	{
-		Modulo //just a value of signature (does not matter if it is KMC based value, or if its min-hash, we just somehow have a value, in this mode the bin id is this value % num_bins
+		Modulo //just a value of signature (does not matter if it is KMC based value, or if its hash minimizer, we just somehow have a value, in this mode the bin id is this value % num_bins
 		//ZigZag // planned, for example we are doing modulo 2 * n_bins and merge 0 with (2*n_bins-1), 1 with (2*n_bins -2), etc.
 	};
 
@@ -176,9 +179,45 @@ namespace kmcdb
 		}
 	}
 
+	//canonical form of the stored k-mers (a k-mer is looked up in the database in this form):
+	//Dont - k-mers as they were read (no canonical form),
+	//Lexi - the lexicographically smaller of the k-mer and its reverse complement,
+	//Mini - the orientation of the k-mer's signature (minimizer)
+	enum class Canonicalization
+	{
+		Dont,
+		Lexi,
+		Mini
+	};
+
+	namespace detail
+	{
+		inline std::string to_string(Canonicalization canonicalization)
+		{
+			switch (canonicalization)
+			{
+			case Canonicalization::Dont: return "Dont";
+			case Canonicalization::Lexi: return "Lexi";
+			case Canonicalization::Mini: return "Mini";
+			}
+			throw std::runtime_error("canonicalization not covered by switch statement");
+		}
+
+		inline Canonicalization canonicalization_from_string(const std::string& canonicalization)
+		{
+			if (canonicalization == "Dont")
+				return Canonicalization::Dont;
+			if (canonicalization == "Lexi")
+				return Canonicalization::Lexi;
+			if (canonicalization == "Mini")
+				return Canonicalization::Mini;
+			throw std::runtime_error("Wrong canonicalization: " + canonicalization);
+		}
+	}
+
 	enum class SignatureSelectionScheme
 	{
-		MinHash
+		HashMinimizer //the signature of a k-mer is its m-mer (canonical) with the smallest hash (see MmerHashMinimizer)
 	};
 
 	namespace detail
@@ -187,15 +226,15 @@ namespace kmcdb
 		{
 			switch (signature_selection_scheme)
 			{
-			case SignatureSelectionScheme::MinHash: return "MinHash";
+			case SignatureSelectionScheme::HashMinimizer: return "HashMinimizer";
 			}
 			throw std::runtime_error("signature_selection_scheme not covered by switch statement");
 		}
 
 		inline SignatureSelectionScheme signature_selection_scheme_from_string(const std::string& signature_selection_scheme)
 		{
-			if (signature_selection_scheme == "MinHash")
-				return SignatureSelectionScheme::MinHash;
+			if (signature_selection_scheme == "HashMinimizer")
+				return SignatureSelectionScheme::HashMinimizer;
 
 			assert(false);
 			throw std::runtime_error("Wrong signature_selection_scheme: " + signature_selection_scheme);
@@ -284,16 +323,93 @@ namespace kmcdb
 		}
 	};
 
+	//How values stored for each k-mer should be interpreted
+	//Plain          - num_samples columns, column i is the value for sample i
+	//SamplesBitmask - each value is a 64-bit word of presence/absence bits, num_samples is the number of words (columns),
+	//                 the real number of samples is Config::num_bitmask_samples; sample i is bit (i % 64) of column (i / 64)
+	//                 (bit 0 is the least significant one); bits for i >= num_bitmask_samples are always zero
+	enum class ValuesLayout
+	{
+		Plain,
+		SamplesBitmask
+	};
+
+	inline std::string to_string(ValuesLayout values_layout)
+	{
+		switch (values_layout)
+		{
+		case ValuesLayout::Plain: return "Plain";
+		case ValuesLayout::SamplesBitmask: return "SamplesBitmask";
+		}
+		throw std::runtime_error("values_layout not covered by switch statement");
+	}
+
+	inline ValuesLayout values_layout_from_string(const std::string& values_layout)
+	{
+		if (values_layout == "Plain")
+			return ValuesLayout::Plain;
+		if (values_layout == "SamplesBitmask")
+			return ValuesLayout::SamplesBitmask;
+		throw std::runtime_error("Wrong values_layout: " + values_layout);
+	}
+
+	//This contains all info needed to extract super-k-mers and put them in appropriate bin
+	//no default constructor and no default values: every field is given at construction, so a field forgotten by
+	//a writer is a compile error (with defaults it was a database with e.g. k = 27 or 512 bins written silently);
+	//the fields stay public and may be changed after construction
+	struct SignatureConfig
+	{
+		uint64_t kmer_len;
+		uint64_t num_bins;
+		uint64_t signature_len; //0 if there are no signatures (see UsesSignature)
+		SignatureSelectionScheme signature_selection_scheme;
+		SignatureToBinMapping signature_to_bin_mapping;
+		Canonicalization canonicalization;
+
+		SignatureConfig(uint64_t kmer_len, uint64_t num_bins, uint64_t signature_len,
+			SignatureSelectionScheme signature_selection_scheme, SignatureToBinMapping signature_to_bin_mapping,
+			Canonicalization canonicalization) :
+			kmer_len(kmer_len),
+			num_bins(num_bins),
+			signature_len(signature_len),
+			signature_selection_scheme(signature_selection_scheme),
+			signature_to_bin_mapping(signature_to_bin_mapping),
+			canonicalization(canonicalization)
+		{
+		}
+
+		//false: no signature of a k-mer is ever needed. All k-mers are in the only bin and their form (none, lexi) does not
+		//depend on m-mers either. The signature length, scheme and mapping mean nothing then
+		bool UsesSignature() const
+		{
+			return num_bins > 1 || canonicalization == Canonicalization::Mini;
+		}
+	};
+
+	//Databases with k up to this one have one bin and no signatures (so also no mini-canonical k-mers): there are at most
+	//4^10 k-mers, so there is nothing to divide, and a signature needs m-mers clearly shorter than k
+	constexpr uint64_t MAX_K_WITHOUT_SIGNATURES = 10;
+
+	//as SignatureConfig: every field given at construction, except kmcdb_version
 	struct Config
 	{
+		//the version of this code for a database being written, the version of the file for a loaded one
 		Version kmcdb_version = KMCDB_VERSION; // mkokot_TODO: hide this ?
-		uint64_t kmer_len = 27;
-		uint64_t num_samples = 1; //mkokot_TODO: consider rename to num_columns
-		uint64_t num_bins = 512;
-		uint64_t signature_len = 9; //mkokot_TODO: reconsider if this should be here, the problem is we don't use signatures for small k, but maybe setting zero is such case is just fine...
+		uint64_t num_samples; //mkokot_TODO: consider rename to num_columns
 		std::vector<uint64_t> num_bytes_single_value;
-		SignatureSelectionScheme signature_selection_scheme = SignatureSelectionScheme::MinHash;
-		SignatureToBinMapping signature_to_bin_mapping = SignatureToBinMapping::Modulo;
+		SignatureConfig signature_config;
+		ValuesLayout values_layout;
+		uint64_t num_bitmask_samples; //only meaningful for ValuesLayout::SamplesBitmask (0 otherwise)
+
+		Config(const SignatureConfig& signature_config, uint64_t num_samples, std::vector<uint64_t> num_bytes_single_value,
+			ValuesLayout values_layout, uint64_t num_bitmask_samples) :
+			num_samples(num_samples),
+			num_bytes_single_value(std::move(num_bytes_single_value)),
+			signature_config(signature_config),
+			values_layout(values_layout),
+			num_bitmask_samples(num_bitmask_samples)
+		{
+		}
 	};
 
 	struct ConfigSortedPlain
@@ -303,6 +419,11 @@ namespace kmcdb
 		}
 		void load(const std::vector<uint8_t>& /*serialized*/, size_t& /*read_pos*/)
 		{
+		}
+		
+		void print(std::ostream& oss) const
+		{
+			oss << "Representation (sorted plain) config:\n";
 		}
 	};
 
@@ -316,6 +437,12 @@ namespace kmcdb
 		void load(const std::vector<uint8_t>& serialized, size_t& read_pos)
 		{
 			refresh::serialization::load_little_endian(lut_prefix_len, serialized, read_pos);
+		}
+
+		void print(std::ostream& oss) const
+		{
+			oss << "Representation (sorted with LUT) config:\n";
+			oss << "\tlut prefix len                 : " << lut_prefix_len << "\n";
 		}
 	};
 
@@ -366,20 +493,33 @@ namespace kmcdb
 		{
 			Config config;
 			std::vector<Value_Type> value_types;
-			KmersRepresentation kmers_representation = KmersRepresentation::SortedPlain;
+			KmersRepresentation kmers_representation;
 			detail::RepresentationConfigVariant representation_config;
+
+			Metadata(const Config& config, std::vector<Value_Type> value_types, KmersRepresentation kmers_representation,
+				const detail::RepresentationConfigVariant& representation_config) :
+				config(config),
+				value_types(std::move(value_types)),
+				kmers_representation(kmers_representation),
+				representation_config(representation_config)
+			{
+			}
 
 			void serialize(std::vector<uint8_t>& serialized) const
 			{
 				assert(value_types.size() == config.num_bytes_single_value.size());
 				using namespace refresh::serialization;
 				detail::serialize(config.kmcdb_version, serialized);
-				serialize_little_endian(config.kmer_len, serialized);
+				serialize_little_endian(config.signature_config.kmer_len, serialized);
 				serialize_little_endian(config.num_samples, serialized);
-				serialize_little_endian(config.num_bins, serialized);
-				serialize_little_endian(config.signature_len, serialized);
-				serialize_string_with_len(to_string(config.signature_selection_scheme), serialized);
-				serialize_string_with_len(to_string(config.signature_to_bin_mapping), serialized);
+				serialize_little_endian(config.signature_config.num_bins, serialized);
+				serialize_little_endian(config.signature_config.signature_len, serialized);
+				//canonicalization before the signature selection scheme: code from before this field (older copies
+				//of kmcdb, the same version) reads it as the scheme, a string, and fails with "Wrong
+				//signature_selection_scheme: Mini" instead of reading a string length as the number of value types
+				serialize_string_with_len(to_string(config.signature_config.canonicalization), serialized);
+				serialize_string_with_len(to_string(config.signature_config.signature_selection_scheme), serialized);
+				serialize_string_with_len(to_string(config.signature_config.signature_to_bin_mapping), serialized);
 				serialize_little_endian(value_types.size(), serialized);
 
 				for (size_t i = 0; i < value_types.size(); ++i)
@@ -388,6 +528,9 @@ namespace kmcdb
 					serialize_little_endian(config.num_bytes_single_value[i], serialized);
 				}
 
+				serialize_string_with_len(to_string(config.values_layout), serialized);
+				serialize_little_endian(config.num_bitmask_samples, serialized);
+
 				serialize_string_with_len(to_string(kmers_representation), serialized);
 				std::visit([&](auto&& arg)
 					{
@@ -395,43 +538,95 @@ namespace kmcdb
 					}, representation_config);
 			}
 
-			void load(const std::vector<uint8_t>& serialized)
+			void print(std::ostream& oss) const
+			{
+				oss << "Base config:\n";
+				assert(value_types.size() == config.num_bytes_single_value.size());
+				oss << "\tkmcdb version                 : " << config.kmcdb_version.to_string() << "\n"
+					<< "\tk                             : " << config.signature_config.kmer_len << "\n"
+					<< "\tnum samples                   : " << config.num_samples << "\n"
+					<< "\tnum bins                      : " << config.signature_config.num_bins << "\n"
+					<< "\tsignature len                 : " << config.signature_config.signature_len << "\n"
+					<< "\tcanonicalization              : " << to_string(config.signature_config.canonicalization) << "\n"
+					<< "\tsignature selection scheme    : " << to_string(config.signature_config.signature_selection_scheme) << "\n"
+					<< "\tsignature to bin mapping      : " << to_string(config.signature_config.signature_to_bin_mapping) << "\n"
+					<< "\tvalue types (num bytes)       :"
+					;
+
+				oss << "\n";
+
+				for (size_t i = 0; i < value_types.size(); ++i)
+					oss << " " << to_string(value_types[i]) << "(" << config.num_bytes_single_value[i] << ")";
+
+				oss << "\n\tvalues layout                 : " << to_string(config.values_layout) << "\n"
+					<< "\tnum bitmask samples           : " << config.num_bitmask_samples << "\n";
+
+				oss << "\tkmers representation          : " << to_string(kmers_representation) << "\n";
+
+				std::visit([&](auto&& arg)
+				{
+					arg.print(oss);
+				}, representation_config);
+			}
+
+			//the version is the first field in every version of the format, so it can be read (and checked) before the
+			//fields whose layout depends on it
+			static Version load_version(const std::vector<uint8_t>& serialized)
+			{
+				Version version{};
+				size_t read_pos = 0;
+				detail::load(version, serialized, read_pos);
+				return version;
+			}
+
+			//the caller checks the version first (load_version), load only parses
+			static Metadata load(const std::vector<uint8_t>& serialized)
 			{
 				using namespace refresh::serialization;
 				size_t read_pos = 0;
-				detail::load(config.kmcdb_version, serialized, read_pos);
-				load_little_endian(config.kmer_len, serialized, read_pos);
-				load_little_endian(config.num_samples, serialized, read_pos);
-				load_little_endian(config.num_bins, serialized, read_pos);
-				load_little_endian(config.signature_len, serialized, read_pos);
-				config.signature_selection_scheme = signature_selection_scheme_from_string(
-					load_string(serialized, read_pos));
-
-				config.signature_to_bin_mapping = signature_to_bin_mapping_from_string(
-					load_string(serialized, read_pos));
+				Version kmcdb_version{};
+				detail::load(kmcdb_version, serialized, read_pos);
+				uint64_t kmer_len, num_samples, num_bins, signature_len;
+				load_little_endian(kmer_len, serialized, read_pos);
+				load_little_endian(num_samples, serialized, read_pos);
+				load_little_endian(num_bins, serialized, read_pos);
+				load_little_endian(signature_len, serialized, read_pos);
+				//before the scheme, see serialize
+				const auto canonicalization = canonicalization_from_string(load_string(serialized, read_pos));
+				const auto signature_selection_scheme = signature_selection_scheme_from_string(load_string(serialized, read_pos));
+				const auto signature_to_bin_mapping = signature_to_bin_mapping_from_string(load_string(serialized, read_pos));
 
 				size_t num_value_types;
 				load_little_endian(num_value_types, serialized, read_pos);
-				value_types.resize(num_value_types);
-				config.num_bytes_single_value.resize(num_value_types);
+				std::vector<Value_Type> value_types(num_value_types);
+				std::vector<uint64_t> num_bytes_single_value(num_value_types);
 
 				for (size_t i = 0; i < value_types.size(); ++i)
 				{
 					value_types[i] = value_type_from_string(
 						load_string(serialized, read_pos));
 
-					load_little_endian(config.num_bytes_single_value[i], serialized, read_pos);
+					load_little_endian(num_bytes_single_value[i], serialized, read_pos);
 				}
 
-				kmers_representation = kmers_representation_from_string(
+				const auto values_layout = values_layout_from_string(load_string(serialized, read_pos));
+				uint64_t num_bitmask_samples;
+				load_little_endian(num_bitmask_samples, serialized, read_pos);
+
+				const auto kmers_representation = kmers_representation_from_string(
 					load_string(serialized, read_pos));
 
-				representation_config = detail::to_variant(kmers_representation);
+				auto representation_config = detail::to_variant(kmers_representation);
 
 				std::visit([&]<typename T>(T && arg)
 				{
 					arg.load(serialized, read_pos);
 				}, representation_config);
+
+				Config config(SignatureConfig(kmer_len, num_bins, signature_len, signature_selection_scheme, signature_to_bin_mapping,
+					canonicalization), num_samples, std::move(num_bytes_single_value), values_layout, num_bitmask_samples);
+				config.kmcdb_version = kmcdb_version;
+				return Metadata(config, std::move(value_types), kmers_representation, representation_config);
 			}
 		};
 	}
