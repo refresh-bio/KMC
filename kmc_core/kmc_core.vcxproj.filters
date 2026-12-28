@@ -230,7 +230,13 @@
     <ClInclude Include="..\kmcdb\libs\refresh\archive\lib\positional_file.h">
       <Filter>kmcdb</Filter>
     </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\aligned_memory.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
     <ClInclude Include="..\kmcdb\libs\refresh\common\lib\defs.h">
+      <Filter>kmcdb</Filter>
+    </ClInclude>
+    <ClInclude Include="..\kmcdb\libs\refresh\common\lib\file_io.h">
       <Filter>kmcdb</Filter>
     </ClInclude>
     <ClInclude Include="..\kmcdb\libs\refresh\common\lib\prefetch.h">

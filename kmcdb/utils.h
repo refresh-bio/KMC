@@ -43,7 +43,7 @@ namespace kmcdb
 	//software version
 	//if the major version of kmcdb API is the same as the version of
 	//kmcdb file it is compatible
-	constexpr Version KMCDB_VERSION{ 0, 1, 0 };
+	constexpr Version KMCDB_VERSION{ 1, 0, 0 };
 
 	namespace detail
 	{

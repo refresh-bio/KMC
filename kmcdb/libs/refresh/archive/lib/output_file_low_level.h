@@ -2,6 +2,7 @@
 
 #include "output_common.h"
 #include "io_utils.h"
+#include "../../common/lib/aligned_memory.h"
 
 #include <string>
 #include <cstring>
@@ -21,7 +22,6 @@
 #define NOMINMAX		// no min and max macros
 #endif
 #include <windows.h>
-#include <malloc.h> 
 #else // Linux, MacOS
 #include <fcntl.h>
 #include <unistd.h>
@@ -108,29 +108,15 @@ namespace refresh
 			// *******************************************************************************************
 			void allocate_buffer()
 			{
-#ifdef _WIN32
-				// Windows
-				buffer = static_cast<uint8_t*>(_aligned_malloc(buffer_size, ALIGNMENT));
-				if (buffer == nullptr) 
+				buffer = static_cast<uint8_t*>(refresh::aligned_malloc(buffer_size, ALIGNMENT));
+				if (buffer == nullptr)
 					throw std::bad_alloc();
-#else
-				// Linux, macOS
-				if (posix_memalign((void **) & buffer, ALIGNMENT, buffer_size) != 0)
-					throw std::bad_alloc();
-#endif
 			}
 
 			// *******************************************************************************************
 			void free_buffer()
 			{
-				if (buffer == nullptr) 
-					return;
-
-#ifdef _WIN32
-				_aligned_free(buffer);
-#else
-				free(buffer);
-#endif
+				refresh::aligned_free(buffer);
 			}
 
 			// *******************************************************************************************
@@ -477,18 +463,9 @@ namespace refresh
 			// *******************************************************************************************
 			uint8_t *allocate_buffer()
 			{
-				uint8_t* ptr;
-
-#ifdef _WIN32
-				// Windows
-				ptr = static_cast<uint8_t*>(_aligned_malloc(buffer_size, ALIGNMENT));
+				uint8_t* ptr = static_cast<uint8_t*>(refresh::aligned_malloc(buffer_size, ALIGNMENT));
 				if (ptr == nullptr)
 					throw std::bad_alloc();
-#else
-				// Linux, macOS
-				if (posix_memalign((void**)&ptr, ALIGNMENT, buffer_size) != 0)
-					throw std::bad_alloc();
-#endif
 
 				return ptr;
 			}
@@ -496,14 +473,7 @@ namespace refresh
 			// *******************************************************************************************
 			void free_buffer(uint8_t *ptr)
 			{
-				if (ptr == nullptr)
-					return;
-
-#ifdef _WIN32
-				_aligned_free(ptr);
-#else
-				free(ptr);
-#endif
+				refresh::aligned_free(ptr);
 			}
 
 			// *******************************************************************************************
