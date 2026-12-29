@@ -79,6 +79,7 @@ template <unsigned SIZE> class CKMC {
 	void ShowSettingsStage2();
 	void ShowSettingsSmallKOpt();
 	std::string RunConfigJson(bool small_k_opt) const;
+	kmcdb::CountLimits GetCountLimits() const;
 
 
 	//small k
@@ -700,6 +701,17 @@ template <unsigned SIZE> std::string CKMC<SIZE>::RunConfigJson(bool small_k_opt)
 }
 
 //----------------------------------------------------------------------------------
+// -ci, -cx, -cs, stored in the output database
+template <unsigned SIZE> kmcdb::CountLimits CKMC<SIZE>::GetCountLimits() const
+{
+	kmcdb::CountLimits res;
+	res.cutoff_min = static_cast<uint64_t>(Params.cutoff_min);
+	res.cutoff_max = static_cast<uint64_t>(Params.cutoff_max);
+	res.counter_max = static_cast<uint64_t>(Params.counter_max);
+	return res;
+}
+
+//----------------------------------------------------------------------------------
 // Show the settings of the KMC (in verbose mode only)
 template <unsigned SIZE> void CKMC<SIZE>::ShowSettingsSmallKOpt()
 {
@@ -975,9 +987,6 @@ public:
 template <unsigned SIZE>
 KMC::Stage2Results CKMC<SIZE>::ProcessSmallKOptimization_Stage2()
 {
-	if (Queues.kmcdb_writer_small_k_opt)
-		Queues.kmcdb_writer_small_k_opt->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(true));
-
 	//just wrap and go to 100 immadiatelly at this method end
 	//we could not show this, but for example in MKMC we assume there will be 200% notfied by progress observer
 	CPercentProgress percent_progress("Stage 2: ", true, Params.percentProgressObserver);
@@ -1078,6 +1087,8 @@ KMC::Stage2Results CKMC<SIZE>::ProcessSmallKOptimization_Stage2()
 			//mkokot_TODO: actually this is more complex, because there are issues if more than one thread at once is listening to cerr cout (because how I implemented this, more comments in kmcdb)
 			Queues.kmcdb_writer_small_k_opt->CaptureStdCout(false);
 			Queues.kmcdb_writer_small_k_opt->CaptureStdCerr(false);
+			Queues.kmcdb_writer_small_k_opt->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(true));
+			Queues.kmcdb_writer_small_k_opt->SetCountLimits({ GetCountLimits() });
 		}
 	}
 	else if (Params.output_type == OutputType::KFF)
@@ -1726,7 +1737,10 @@ template <unsigned SIZE> KMC::Stage2Results CKMC<SIZE>::ProcessStage2_impl()
 
 	ShowSettingsStage2();
 	if (Queues.kmcdb_writer)
+	{
 		Queues.kmcdb_writer->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(false));
+		Queues.kmcdb_writer->SetCountLimits({ GetCountLimits() });
+	}
 
 	// ***** Stage 2 *****
 	Queues.bd->reset_reading();

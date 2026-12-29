@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -192,6 +193,108 @@ namespace kmcdb
 			if (!archive->get_part(stream_id, static_cast<int>(i), data, meta))
 				throw std::runtime_error("Cannot read stream " + stream_name);
 			res.push_back(detail::load_counts_histogram(data, kind));
+		}
+		return res;
+	}
+
+	//************************************************************************************************************
+	// The limits kmc used for one sample (-ci, -cx, -cs): the database has the k-mers of the input with counts in
+	// [cutoff_min, cutoff_max], and a counter larger than counter_max is stored as counter_max.
+	// An optional stream (stream_names::COUNT_LIMITS) with the limits of all samples (with a samples bitmask: of the samples, not
+	// of the words). Only for databases made by kmc: the result of an operation on databases does not have all k-mers of an
+	// input with counts in a range (e.g. a union), so there the limits are not known.
+	//************************************************************************************************************
+	struct CountLimits
+	{
+		static constexpr uint64_t NoLimit = std::numeric_limits<uint64_t>::max();
+
+		uint64_t cutoff_min = 1;
+		uint64_t cutoff_max = NoLimit;
+		uint64_t counter_max = NoLimit;
+
+		bool operator==(const CountLimits&) const = default;
+	};
+
+	namespace detail
+	{
+		// uint64_t: number of values of a sample, number of samples; then the values of each sample: cutoff_min, cutoff_max, counter_max
+		//The number of values is stored, so more of them may follow these three in the future: a reader skips those it does not know.
+		constexpr uint64_t COUNT_LIMITS_N_VALUES = 3;
+
+		inline std::vector<uint8_t> serialize_count_limits(const std::vector<CountLimits>& limits)
+		{
+			std::vector<uint8_t> res;
+			refresh::serialization::serialize_little_endian(COUNT_LIMITS_N_VALUES, res);
+			refresh::serialization::serialize_little_endian(static_cast<uint64_t>(limits.size()), res);
+			for (const auto& x : limits)
+				for (const uint64_t value : { x.cutoff_min, x.cutoff_max, x.counter_max })
+					refresh::serialization::serialize_little_endian(value, res);
+			return res;
+		}
+
+		inline std::vector<CountLimits> load_count_limits(const std::vector<uint8_t>& data)
+		{
+			const auto error = [] { return std::runtime_error("Limits of counts: wrong data in stream " + stream_names::COUNT_LIMITS); };
+			constexpr size_t header_size = 2 * sizeof(uint64_t);
+			if (data.size() < header_size)
+				throw error();
+			uint64_t n_values, n_samples;
+			size_t pos{};
+			refresh::serialization::load_little_endian(n_values, data, pos);
+			refresh::serialization::load_little_endian(n_samples, data, pos);
+
+			const uint64_t n_all_values = (data.size() - header_size) / sizeof(uint64_t);
+			if ((data.size() - header_size) % sizeof(uint64_t) || n_values < COUNT_LIMITS_N_VALUES ||
+				n_all_values % n_values || n_all_values / n_values != n_samples)
+				throw error();
+
+			std::vector<CountLimits> res(n_samples);
+			for (auto& x : res)
+			{
+				for (uint64_t* value : { &x.cutoff_min, &x.cutoff_max, &x.counter_max })
+					refresh::serialization::load_little_endian(*value, data, pos);
+				pos += (n_values - COUNT_LIMITS_N_VALUES) * sizeof(uint64_t);
+			}
+			return res;
+		}
+	}
+
+	//the limits of all samples, empty if the database does not have them
+	inline std::vector<CountLimits> LoadCountLimits(MetadataReader& metadata_reader)
+	{
+		auto* archive = detail::get_archive_from_metadata_reader(metadata_reader);
+		const int stream_id = archive->get_stream_id(stream_names::COUNT_LIMITS);
+		if (stream_id == -1)
+			return {};
+		std::vector<uint8_t> data;
+		uint64_t meta;
+		if (!archive->get_part(stream_id, 0, data, meta))
+			throw std::runtime_error("Cannot read stream " + stream_names::COUNT_LIMITS);
+		return detail::load_count_limits(data);
+	}
+
+	//The Content histogram of a sample from its Input histogram and the limits: exactly what counting the stored counters gives.
+	//Empty if it does not follow from them, because the input histogram is not exact in the needed range.
+	inline std::optional<CountsHistogram> ContentHistogramFromInput(const CountsHistogram& input, const CountLimits& limits)
+	{
+		if (input.exact_from > (std::max<uint64_t>)(1, limits.cutoff_min))
+			return std::nullopt;
+		//the last item has all counts from at_least_from on: they must be all above cutoff_max, or all stored as counter_max
+		if (input.at_least_from && input.at_least_from <= limits.cutoff_max &&
+			!(limits.cutoff_max == CountLimits::NoLimit && input.at_least_from >= limits.cutoff_min && input.at_least_from >= limits.counter_max))
+			return std::nullopt;
+
+		CountsHistogram res;
+		res.kind = CountsHistogramKind::Content;
+		for (const auto& [count, n_kmers] : input.items)
+		{
+			if (count < limits.cutoff_min || count > limits.cutoff_max)
+				continue;
+			const uint64_t counter = (std::min)(count, limits.counter_max);
+			if (!res.items.empty() && res.items.back().first == counter)
+				res.items.back().second += n_kmers;
+			else
+				res.items.emplace_back(counter, n_kmers);
 		}
 		return res;
 	}

@@ -328,6 +328,23 @@ namespace kmcdb
 					throw std::runtime_error("Cannot store the histogram of counts");
 		}
 
+		//the limits of counts of all samples (see CountLimits in counts_histogram.h); once, before Close
+		void SetCountLimits(const std::vector<CountLimits>& limits)
+		{
+			if (is_closed)
+				throw std::runtime_error("SetCountLimits after Close");
+			const auto& config = metadata.config;
+			if (limits.size() != (config.values_layout == ValuesLayout::SamplesBitmask ? config.num_bitmask_samples : config.num_samples))
+				throw std::runtime_error("SetCountLimits: wrong number of samples: " + std::to_string(limits.size()));
+			if (archive.get_stream_id(stream_names::COUNT_LIMITS) != -1)
+				throw std::runtime_error("SetCountLimits called twice");
+			const int limits_stream_id = archive.register_stream(stream_names::COUNT_LIMITS);
+			if (limits_stream_id == -1)
+				throw std::runtime_error("Cannot create stream " + stream_names::COUNT_LIMITS);
+			if (!archive.add_part(limits_stream_id, detail::serialize_count_limits(limits)))
+				throw std::runtime_error("Cannot store the limits of counts");
+		}
+
 		//dtor will also close, but the possible exceptions will be silenced
 		//having this method the caller may catch the exception and handle it
 		void Close()
