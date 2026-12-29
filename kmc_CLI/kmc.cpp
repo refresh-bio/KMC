@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../kmc_core/kmc_runner.h"
+#include "../kmc_core/build_info.h"
 #include <cstring>
 #include <iostream>
 #include <fstream>
@@ -24,7 +25,7 @@ struct Params
 // Show execution options of the software
 void usage()
 {
-	cout << "K-Mer Counter (KMC) ver. " << KMC::CfgConsts::kmc_ver << " (" << KMC::CfgConsts::kmc_date << ")\n"
+	cout << KMC::program_version("K-Mer Counter (KMC) ver. " + KMC::CfgConsts::kmc_ver) << " (" << KMC::CfgConsts::kmc_date << ")\n"
 		<< "Usage:\n kmc [options] <input_file_name> <output_file_name> <working_directory>\n"
 		<< " kmc [options] <@input_file_names> <output_file_name> <working_directory>\n"
 		<< "Parameters:\n"

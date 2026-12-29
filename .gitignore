@@ -74,3 +74,4 @@ bin/
 /kmc_tools/x64/Release
 /py_kmc_api/x64/Release
 /x64/Release
+kmc_core/git_commit.txt

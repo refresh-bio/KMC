@@ -88,6 +88,7 @@ $(KMC_MAIN_DIR)/rev_byte.o \
 $(KMC_MAIN_DIR)/bkb_writer.o \
 $(KMC_MAIN_DIR)/cpu_info.o \
 $(KMC_MAIN_DIR)/bkb_reader.o \
+$(KMC_MAIN_DIR)/build_info.o \
 $(KMC_MAIN_DIR)/fastq_reader.o \
 $(KMC_MAIN_DIR)/timer.o \
 $(KMC_MAIN_DIR)/develop.o \
@@ -153,6 +154,15 @@ $(LIB_ZLIB):
 $(KMC_CLI_OBJS) $(KMC_CORE_OBJS) $(KMC_DUMP_OBJS) $(KMC_API_OBJS) $(KFF_OBJS) $(KMC_TOOLS_OBJS): %.o: %.cpp
 	$(CXX) $(CFLAGS) -I $(KMCDB_DIR) -I $(KMCDB_DIR)/libs -c $< -o $@
 
+#the commit is compiled into one file, which depends on a file changed only when the commit changes
+GIT_COMMIT := $(shell git describe --always --dirty 2>/dev/null)
+GIT_COMMIT_FILE = $(KMC_MAIN_DIR)/git_commit.txt
+ifneq ($(MAKECMDGOALS),clean)
+dummy := $(shell echo '$(GIT_COMMIT)' | cmp -s - $(GIT_COMMIT_FILE) || echo '$(GIT_COMMIT)' > $(GIT_COMMIT_FILE))
+endif
+$(KMC_MAIN_DIR)/build_info.o: CFLAGS += -DGIT_COMMIT=$(GIT_COMMIT)
+$(KMC_MAIN_DIR)/build_info.o: $(GIT_COMMIT_FILE)
+
 $(KMC_MAIN_DIR)/raduls_sse2.o: $(KMC_MAIN_DIR)/raduls_sse2.cpp
 	$(CXX) $(CFLAGS) -msse2 -c $< -o $@
 $(KMC_MAIN_DIR)/raduls_sse41.o: $(KMC_MAIN_DIR)/raduls_sse41.cpp
@@ -197,6 +207,7 @@ py_kmc_api: $(PY_KMC_API_OBJS) $(PY_KMC_API_OBJS)
 
 clean:
 	-rm -f $(KMC_MAIN_DIR)/*.o
+	-rm -f $(GIT_COMMIT_FILE)
 	-rm -f $(KMC_API_DIR)/*.o
 	-rm -f $(KMC_DUMP_DIR)/*.o
 	-rm -f $(KMC_TOOLS_DIR)/*.o

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GIT_COMMIT for build_info.cpp; the file is compiled again when the value changes -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="KmcGitCommit" BeforeTargets="ClCompile">
+    <Exec Command="git describe --always --dirty" WorkingDirectory="$(MSBuildThisFileDirectory)" ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="KmcGitCommitOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="KmcGitCommitExitCode" />
+    </Exec>
+    <ItemGroup Condition="'$(KmcGitCommitExitCode)' == '0'">
+      <ClCompile Condition="'%(ClCompile.Filename)' == 'build_info'">
+        <PreprocessorDefinitions>GIT_COMMIT=$(KmcGitCommitOutput);%(ClCompile.PreprocessorDefinitions)</PreprocessorDefinitions>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
+</Project>

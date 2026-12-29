@@ -228,6 +228,7 @@
     <ClInclude Include="kb_reader.h" />
     <ClInclude Include="kb_sorter.h" />
     <ClInclude Include="kb_storer.h" />
+    <ClInclude Include="build_info.h" />
     <ClInclude Include="kff_writer.h" />
     <ClInclude Include="kmc.h" />
     <ClInclude Include="kmc_runner.h" />
@@ -258,6 +259,7 @@
     <ClCompile Include="..\kmc_api\kmer_api.cpp" />
     <ClCompile Include="..\kmc_api\mmer.cpp" />
     <ClCompile Include="bkb_reader.cpp" />
+    <ClCompile Include="build_info.cpp" />
     <ClCompile Include="bkb_writer.cpp" />
     <ClCompile Include="cpu_info.cpp" />
     <ClCompile Include="develop.cpp" />
@@ -310,6 +312,7 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="git_commit.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

@@ -13,6 +13,7 @@
 
 #include "defs.h"
 #include "params.h"
+#include "build_info.h"
 #include "kmer.h"
 #include <fstream>
 #include <cstdio>
@@ -685,18 +686,30 @@ template <unsigned SIZE> std::string CKMC<SIZE>::RunConfigJson(bool small_k_opt)
 		.Add("counter_max", Params.counter_max)
 		.Add("max_memory_bytes", Params.max_mem_size)
 		.Add("threads", Params.n_threads)
-		.Add("small_k_optimization", small_k_opt);
+		.Add("readers", Params.n_readers)
+		.Add("splitters", Params.n_splitters)
+		.Add("temporary_directory", Params.working_directory)
+		.Add("estimate_histogram", Params.estimateHistogramCfg != KMC::EstimateHistogramCfg::DONT_ESTIMATE)
+		.Add("small_k_optimization", small_k_opt)
+		.Add("small_k_optimization_disabled", Params.disable_small_k_opt);
 	if (small_k_opt)
 		return res.str(); //the rest is not used
 
 	res.Add("signature_len", Params.signature_len)
 		.Add("signature_selection_scheme", KMC::to_string(Params.signature_selection_scheme))
+		.Add("signature_to_bin_mapping", Params.sig_to_bin_mapping)
+		.Add("signature_to_bin_map_stats_percentage", Params.sig_to_bin_map_stats_percentage)
 		.Add("bins", Params.n_bins)
 		.Add("ram_only", Params.mem_mode)
+		.Add("reopen_temporary_files", Params.reopen_tmp_each_time)
 		.Add("strict_memory", Params.use_strict_mem)
 		.Add("sorters", Params.n_sorters)
 		.Add("stage2_max_memory_bytes", Params.max_mem_stage2)
 		.Add("max_x", Params.max_x);
+	if (Params.use_strict_mem)
+		res.Add("strict_memory_uncompactors", Params.sm_n_uncompactors)
+			.Add("strict_memory_sorting_threads", Params.sm_n_sorting_threads)
+			.Add("strict_memory_mergers", Params.sm_n_mergers);
 	return res.str();
 }
 
@@ -1087,7 +1100,7 @@ KMC::Stage2Results CKMC<SIZE>::ProcessSmallKOptimization_Stage2()
 			//mkokot_TODO: actually this is more complex, because there are issues if more than one thread at once is listening to cerr cout (because how I implemented this, more comments in kmcdb)
 			Queues.kmcdb_writer_small_k_opt->CaptureStdCout(false);
 			Queues.kmcdb_writer_small_k_opt->CaptureStdCerr(false);
-			Queues.kmcdb_writer_small_k_opt->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(true));
+			Queues.kmcdb_writer_small_k_opt->SetRunInfo(KMC::program_version(std::string("kmc ") + KMC_VER), RunConfigJson(true));
 			Queues.kmcdb_writer_small_k_opt->SetCountLimits({ GetCountLimits() });
 		}
 	}
@@ -1738,7 +1751,7 @@ template <unsigned SIZE> KMC::Stage2Results CKMC<SIZE>::ProcessStage2_impl()
 	ShowSettingsStage2();
 	if (Queues.kmcdb_writer)
 	{
-		Queues.kmcdb_writer->SetRunInfo(std::string("kmc ") + KMC_VER, RunConfigJson(false));
+		Queues.kmcdb_writer->SetRunInfo(KMC::program_version(std::string("kmc ") + KMC_VER), RunConfigJson(false));
 		Queues.kmcdb_writer->SetCountLimits({ GetCountLimits() });
 	}
 
